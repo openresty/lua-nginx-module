@@ -3873,7 +3873,11 @@ This directive controls whether to check for premature client connection abortio
 
 When this directive is on, the ngx_lua module will monitor the premature connection close event on the downstream connections and when there is such an event, it will call the user Lua function callback (registered by [ngx.on_abort](#ngxon_abort)) or just stop and clean up all the Lua "light threads" running in the current request's request handler when there is no user callback function registered.
 
-According to the current implementation, however, if the client closes the connection before the Lua code finishes reading the request body data via [ngx.req.socket](#ngxreqsocket), then ngx_lua will neither stop all the running "light threads" nor call the user callback (if [ngx.on_abort](#ngxon_abort) has been called). Instead, the reading operation on [ngx.req.socket](#ngxreqsocket) will just return the error message "client aborted" as the second return value (the first return value is surely `nil`).
+If the client disconnects during a pending [ngx.req.socket](#ngxreqsocket) body read, the read returns `nil` with the error `"client aborted"`. The other light threads continue running.
+
+If Lua cancels the pending body read first, client-abort monitoring resumes. A later disconnect invokes the registered callback or, if none was registered, stops the request's light threads. This also applies when additional body bytes arrive between cancellation and disconnect.
+
+For pipelined HTTPS requests, the monitor can detect a TLS `close_notify` even when the next request exactly fills the header buffer. If more application data follows, it stays available for the next request. A TLS close notification behind those unread bytes becomes visible when nginx reads them.
 
 When TCP keepalive is disabled, it is relying on the client side to close the socket gracefully (by sending a `FIN` packet or something like that). For (soft) real-time web applications, it is highly recommended to configure the [TCP keepalive](http://tldp.org/HOWTO/TCP-Keepalive-HOWTO/overview.html) support in your system's TCP stack implementation in order to detect "half-open" TCP connections in time.
 

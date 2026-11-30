@@ -248,12 +248,9 @@ ngx_http_lua_access_by_chunk(lua_State *L, ngx_http_request_t *r)
     ngx_int_t            rc;
     ngx_uint_t           nreqs;
     lua_State           *co;
-    ngx_event_t         *rev;
     ngx_connection_t    *c;
     ngx_http_lua_ctx_t  *ctx;
     ngx_pool_cleanup_t  *cln;
-
-    ngx_http_lua_loc_conf_t     *llcf;
 
     /*  {{{ new coroutine to handle request */
     co = ngx_http_lua_new_thread(r, L, &co_ref);
@@ -317,29 +314,8 @@ ngx_http_lua_access_by_chunk(lua_State *L, ngx_http_request_t *r)
 
     ctx->context = NGX_HTTP_LUA_CONTEXT_ACCESS;
 
-    llcf = ngx_http_get_module_loc_conf(r, ngx_http_lua_module);
-
-    if (llcf->check_client_abort) {
-        r->read_event_handler = ngx_http_lua_rd_check_broken_connection;
-
-#if (NGX_HTTP_V2)
-        if (!r->stream) {
-#endif
-
-        rev = r->connection->read;
-
-        if (!rev->active) {
-            if (ngx_add_event(rev, NGX_READ_EVENT, 0) != NGX_OK) {
-                return NGX_ERROR;
-            }
-        }
-
-#if (NGX_HTTP_V2)
-        }
-#endif
-
-    } else {
-        r->read_event_handler = ngx_http_block_reading;
+    if (ngx_http_lua_set_read_handler(r) != NGX_OK) {
+        return NGX_ERROR;
     }
 
     c = r->connection;

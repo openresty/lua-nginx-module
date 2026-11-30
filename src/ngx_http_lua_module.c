@@ -846,6 +846,7 @@ ngx_http_lua_init(ngx_conf_t *cf)
 {
     int                         multi_http_blocks;
     ngx_int_t                   rc;
+    ngx_uint_t                  n;
     ngx_array_t                *arr;
     ngx_http_handler_pt        *h;
     volatile ngx_cycle_t       *saved_cycle;
@@ -933,20 +934,27 @@ ngx_http_lua_init(ngx_conf_t *cf)
 
     dd("requires log: %d", (int) lmcf->requires_log);
 
-    if (lmcf->requires_log) {
+    n = lmcf->requires_log + (lmcf->pipe_handler != NULL);
+    if (n) {
         arr = &cmcf->phases[NGX_HTTP_LOG_PHASE].handlers;
-        h = ngx_array_push(arr);
+        h = ngx_array_push_n(arr, n);
         if (h == NULL) {
             return NGX_ERROR;
         }
 
-        if (arr->nelts > 1) {
+        if (arr->nelts > n) {
             h = arr->elts;
-            ngx_memmove(&h[1], h,
-                        (arr->nelts - 1) * sizeof(ngx_http_handler_pt));
+            ngx_memmove(&h[n], h, (arr->nelts - n) * sizeof(*h));
         }
 
-        *h = ngx_http_lua_log_handler;
+        if (lmcf->pipe_handler) {
+            /* The access log reads r->pipeline directly for $pipe. */
+            *h++ = ngx_http_lua_mark_pipelined_request;
+        }
+
+        if (lmcf->requires_log) {
+            *h = ngx_http_lua_log_handler;
+        }
     }
 
     if (multi_http_blocks || lmcf->requires_header_filter) {
@@ -1606,6 +1614,8 @@ ngx_http_lua_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_http_lua_loc_conf_t *prev = parent;
     ngx_http_lua_loc_conf_t *conf = child;
 
+    ngx_http_lua_main_conf_t  *lmcf;
+
     if (conf->rewrite_src.value.len == 0) {
         conf->rewrite_src = prev->rewrite_src;
         conf->rewrite_handler = prev->rewrite_handler;
@@ -1739,6 +1749,15 @@ ngx_http_lua_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_value(conf->enable_code_cache, prev->enable_code_cache, 1);
     ngx_conf_merge_value(conf->http10_buffering, prev->http10_buffering, 1);
     ngx_conf_merge_value(conf->check_client_abort, prev->check_client_abort, 0);
+    if (conf->check_client_abort) {
+        lmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_lua_module);
+        if (lmcf->pipe_handler == NULL
+            && ngx_http_lua_init_pipe_variable(cf) != NGX_OK)
+        {
+            return NGX_CONF_ERROR;
+        }
+    }
+
     ngx_conf_merge_value(conf->use_default_type, prev->use_default_type, 1);
 
     ngx_conf_merge_msec_value(conf->keepalive_timeout,

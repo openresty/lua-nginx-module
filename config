@@ -419,6 +419,20 @@ ngx_feature_test='setsockopt(1, SOL_SOCKET, SO_PASSCRED, NULL, 0);'
 
 # ----------------------------------------
 
+if [ "$NGX_PLATFORM" != win32 ]; then
+    ngx_feature="poll() for downstream socket hangups"
+    ngx_feature_name=NGX_HTTP_LUA_HAVE_POLL
+    ngx_feature_run=no
+    ngx_feature_incs="#include <poll.h>"
+    ngx_feature_path=
+    ngx_feature_libs=
+    ngx_feature_test='struct pollfd pfd = { -1, 0, 0 };
+                      (void) poll(&pfd, 1, 0);'
+    . auto/feature
+fi
+
+# ----------------------------------------
+
 ngx_feature="SA_RESTART"
 ngx_feature_libs=
 ngx_feature_name="NGX_HTTP_LUA_HAVE_SA_RESTART"

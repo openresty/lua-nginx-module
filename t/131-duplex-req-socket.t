@@ -21,9 +21,8 @@ BEGIN {
     $ENV{TEST_NGINX_EVENT_TYPE} = 'poll';
     $ENV{MOCKEAGAIN_WRITE_TIMEOUT_PATTERN} = 'slow';
 
-    if ($ENV{TEST_NGINX_USE_HTTP3}) {
-        $SkipReason = "http3 does not support ngx.req.socket()";
-    }
+    $SkipReason = "request sockets require HTTP/1.x"
+        if $ENV{TEST_NGINX_USE_HTTP2} || $ENV{TEST_NGINX_USE_HTTP3};
 }
 
 use Test::Nginx::Socket::Lua $SkipReason ? (skip_all => $SkipReason) : ();
@@ -32,7 +31,7 @@ log_level('debug');
 
 repeat_each(2);
 
-plan tests => repeat_each() * (blocks() * 2);
+plan 'no_plan';
 
 run_tests();
 
@@ -145,3 +144,158 @@ Content-Length: 1
 --- wait: 0.1
 --- ignore_response
 --- timeout: 10
+
+
+
+=== TEST 3: canceling a raw reader wakes the pending writer
+--- config
+    lua_socket_log_errors off;
+
+    location = /child {
+        content_by_lua_block {
+            ngx.sleep(0.05)
+        }
+    }
+
+    location /t {
+        content_by_lua_block {
+            local sock = assert(ngx.req.socket(true))
+            local writer = ngx.thread.spawn(function()
+                local bytes, err = sock:send("slow")
+                assert(bytes == nil and err == "closed", err)
+                ngx.log(ngx.INFO, "writer resumed in ", ngx.var.uri)
+            end)
+            local reader = ngx.thread.spawn(function()
+                return sock:receive(1)
+            end)
+            assert(ngx.thread.kill(reader))
+            ngx.location.capture("/child")
+            assert(ngx.thread.wait(writer))
+        }
+    }
+--- request
+POST /t
+--- more_headers
+Content-Length: 8
+--- no_error_log
+[error]
+--- error_log eval: qr{writer resumed in /t, .*request: "POST /t HTTP/1\.1", host:}
+--- ignore_response
+
+
+
+=== TEST 4: canceling a raw writer returns partial input to the reader
+--- config
+    lua_socket_log_errors off;
+
+    location /t {
+        content_by_lua_block {
+            local sock = assert(ngx.req.socket(true))
+
+            -- The last "b" rules out the first "xab" as a delimiter start.
+            -- The iterator returns those three bytes and retains the second
+            -- "xab" for the next reader, even with one-byte socket reads.
+            local prime = assert(sock:receiveuntil("xabxa!"))
+            assert(prime(3) == "xab")
+
+            local iter = assert(sock:receiveuntil("abc"))
+            local reader = ngx.thread.spawn(function()
+                return iter()
+            end)
+            local writer = ngx.thread.spawn(function()
+                return sock:send("slow")
+            end)
+            assert(ngx.thread.kill(writer))
+            local ok, data, err, partial = ngx.thread.wait(reader)
+            assert(ok and data == nil and err == "closed", err)
+            assert(partial == "xab", partial)
+            ngx.log(ngx.INFO, "cancel complete")
+        }
+    }
+--- request eval
+"POST /t\nxabxab"
+--- more_headers
+Content-Length: 8
+--- no_error_log
+[error]
+--- error_log: cancel complete
+--- ignore_response
+
+
+
+=== TEST 5: canceling a pending body read restores client abort monitoring
+--- config
+    lua_check_client_abort on;
+    lua_socket_log_errors off;
+
+    location /t {
+        content_by_lua_block {
+            local start = tonumber(ngx.var.request_length)
+            local sock = assert(ngx.req.socket())
+            assert(ngx.on_abort(function()
+                assert(tonumber(ngx.var.request_length) - start
+                       == tonumber(ngx.var.arg_sent))
+                local data, err = sock:receive(1)
+                assert(data == nil and err == "closed", err)
+                ngx.log(ngx.INFO, "client abort after reader cancellation")
+                ngx.exit(444)
+            end))
+
+            local reader = ngx.thread.spawn(function()
+                return sock:receive(8)
+            end)
+            assert(ngx.thread.kill(reader))
+            ngx.sleep(1)
+        }
+    }
+--- request eval
+[
+    "POST /t?sent=0",
+    ["POST /t?sent=3\n", { value => "123", delay_before => 0.1 }],
+    ["POST /t?sent=8\n", { value => "123", delay_before => 0.1 },
+                         { value => "45678", delay_before => 0.1 }],
+]
+--- more_headers
+Content-Length: 8
+--- no_error_log
+[error]
+--- grep_error_log: client abort after reader cancellation
+--- grep_error_log_out
+client abort after reader cancellation
+--- timeout: 0.2
+--- abort
+--- wait: 0.1
+--- ignore_response
+
+
+
+=== TEST 6: cancel both raw socket operations before the close notification
+--- config
+    lua_socket_log_errors off;
+
+    location /t {
+        content_by_lua_block {
+            local sock = assert(ngx.req.socket(true))
+            local reader = ngx.thread.spawn(function()
+                return sock:receive(1)
+            end)
+            local writer = ngx.thread.spawn(function()
+                return sock:send("slow")
+            end)
+
+            assert(ngx.thread.kill(reader))
+            assert(ngx.thread.kill(writer))
+            ngx.sleep(0.01)
+            local bytes, err = sock:send("done")
+            assert(bytes == nil and err == "closed", err)
+            ngx.log(ngx.INFO, "both canceled")
+        }
+    }
+--- request
+POST /t
+--- more_headers
+Content-Length: 8
+--- no_error_log
+[error]
+--- error_log: both canceled
+--- ignore_response

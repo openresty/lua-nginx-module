@@ -183,6 +183,7 @@ enum {
     SOCKET_OP_READ         = 0x02,
     SOCKET_OP_WRITE        = 0x04,
     SOCKET_OP_RESUME_CONN  = 0x08,
+    SOCKET_OP_CLOSED       = 0x10,
 };
 
 
@@ -3081,7 +3082,9 @@ success:
                        "lua tcp socket try to recv data %O: \"%V?%V\"",
                        size, &r->uri, &r->args);
 
-        n = c->recv(c, b->last, size);
+        {
+            n = c->recv(c, b->last, size);
+        }
 
         dd("read event ready: %d", (int) c->read->ready);
 
@@ -4699,6 +4702,73 @@ ngx_http_lua_socket_tcp_conn_op_resume_retval_handler(ngx_http_request_t *r,
 
 
 static void
+ngx_http_lua_socket_unlink_downstream(ngx_http_request_t *r,
+    ngx_http_lua_socket_tcp_upstream_t *u)
+{
+    ngx_http_lua_ctx_t       *ctx;
+    ngx_http_lua_loc_conf_t  *llcf;
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_lua_module);
+    if (ctx == NULL || ctx->downstream != u) {
+        return;
+    }
+
+    ctx->downstream = NULL;
+
+    if (r->read_event_handler == ngx_http_lua_req_socket_rev_handler) {
+        llcf = ngx_http_get_module_loc_conf(r, ngx_http_lua_module);
+        r->read_event_handler = llcf->check_client_abort
+                                ? ngx_http_lua_rd_check_broken_connection
+                                : ngx_http_block_reading;
+    }
+}
+
+
+static ngx_int_t
+ngx_http_lua_socket_closed_resume(ngx_http_request_t *r)
+{
+    return ngx_http_lua_socket_tcp_resume_helper(r, SOCKET_OP_CLOSED);
+}
+
+
+static void
+ngx_http_lua_socket_closed_handler(ngx_event_t *ev)
+{
+    ngx_http_lua_co_ctx_t               *coctx = ev->data;
+    ngx_http_lua_socket_tcp_upstream_t  *u = coctx->data;
+    ngx_http_request_t                  *r = u->request;
+    ngx_connection_t                    *c = r->connection;
+    ngx_http_log_ctx_t                  *log_ctx = c->log->data;
+    ngx_http_lua_ctx_t                  *ctx;
+
+    log_ctx->current_request = r;
+    ctx = ngx_http_get_module_ctx(r, ngx_http_lua_module);
+    ctx->cur_co_ctx = coctx;
+    ctx->resume_handler = ngx_http_lua_socket_closed_resume;
+    r->write_event_handler(r);
+    ngx_http_run_posted_requests(c);
+}
+
+
+static void
+ngx_http_lua_socket_clear_waiter(ngx_http_lua_co_ctx_t *coctx)
+{
+    if (coctx == NULL) {
+        return;
+    }
+
+    if (coctx->sleep.handler == ngx_http_lua_socket_closed_handler
+        && coctx->sleep.timer_set)
+    {
+        ngx_del_timer(&coctx->sleep);
+    }
+
+    coctx->data = NULL;
+    coctx->cleanup = NULL;
+}
+
+
+static void
 ngx_http_lua_socket_tcp_finalize(ngx_http_request_t *r,
     ngx_http_lua_socket_tcp_upstream_t *u)
 {
@@ -4725,6 +4795,13 @@ ngx_http_lua_socket_tcp_finalize(ngx_http_request_t *r,
     }
 
     if (u->raw_downstream || u->body_downstream) {
+        ngx_http_lua_socket_unlink_downstream(r, u);
+        ngx_http_lua_socket_clear_waiter(u->read_co_ctx);
+        ngx_http_lua_socket_clear_waiter(u->write_co_ctx);
+        u->read_co_ctx = NULL;
+        u->write_co_ctx = NULL;
+        u->read_waiting = 0;
+        u->write_waiting = 0;
         u->peer.connection = NULL;
         return;
     }
@@ -5677,6 +5754,8 @@ ngx_http_lua_req_socket(lua_State *L)
     }
 
     if (raw) {
+        ngx_http_lua_stop_canceled_socket(r);
+
         if (c->write->timer_set) {
             ngx_del_timer(c->write);
         }
@@ -6379,6 +6458,8 @@ ngx_http_lua_socket_push_input_data(ngx_http_request_t *r,
     size_t                   nbufs;
     luaL_Buffer              luabuf;
 
+    ngx_http_lua_socket_compiled_pattern_t  *cp;
+
     dd("bufs_in: %p, buf_in: %p", u->bufs_in, u->buf_in);
 
     nbufs = 0;
@@ -6404,6 +6485,19 @@ ngx_http_lua_socket_push_input_data(ngx_http_request_t *r,
 #endif
 
         nbufs++;
+    }
+
+    if (u->peer.connection == NULL
+        && u->ft_type == NGX_HTTP_LUA_SOCKET_FT_CLOSED
+        && u->input_filter_ctx && u->input_filter_ctx != u)
+    {
+        cp = u->input_filter_ctx;
+        if (cp->state > 0) {
+            luaL_addlstring(&luabuf, (char *) cp->pattern.data, cp->state);
+#if (DDEBUG) || (NGX_DTRACE)
+            size += cp->state;
+#endif
+        }
     }
 
     luaL_pushresult(&luabuf);
@@ -6616,6 +6710,13 @@ ngx_http_lua_socket_tcp_resume_helper(ngx_http_request_t *r, int socket_op)
 
     switch (socket_op) {
 
+    case SOCKET_OP_CLOSED:
+        u = coctx->data;
+        u->ft_type = NGX_HTTP_LUA_SOCKET_FT_CLOSED;
+        prepare_retvals = u->read_waiting ? u->read_prepare_retvals
+                                          : u->write_prepare_retvals;
+        break;
+
     case SOCKET_OP_RESUME_CONN:
         conn_op_ctx = coctx->data;
         u = conn_op_ctx->u;
@@ -6643,6 +6744,10 @@ ngx_http_lua_socket_tcp_resume_helper(ngx_http_request_t *r, int socket_op)
                    "u:%p", prepare_retvals, u);
 
     nret = prepare_retvals(r, u, ctx->cur_co_ctx->co);
+    if (socket_op == SOCKET_OP_CLOSED) {
+        ngx_http_lua_socket_tcp_finalize(r, u);
+    }
+
     if (socket_op == SOCKET_OP_CONNECT && nret > 1) {
         ngx_http_lua_socket_tcp_cleanup_failed_connect(r, u);
     }
@@ -6727,6 +6832,9 @@ ngx_http_lua_coctx_cleanup(void *data)
     ngx_http_lua_socket_tcp_upstream_t      *u;
     ngx_http_lua_co_ctx_t                   *coctx = data;
 
+    ngx_http_lua_co_ctx_t                   *waiter;
+    ngx_http_request_t                      *r;
+
     dd("running coctx cleanup");
 
     u = coctx->data;
@@ -6738,7 +6846,43 @@ ngx_http_lua_coctx_cleanup(void *data)
         return;
     }
 
-    ngx_http_lua_socket_tcp_finalize(u->request, u);
+    r = u->request;
+
+    if (u->peer.connection && (u->raw_downstream || u->body_downstream)) {
+        ngx_http_lua_cancel_req_socket(r, u->raw_downstream);
+    }
+
+    if (u->raw_downstream && u->read_waiting && u->write_waiting) {
+        /* Resume the other operation after cancellation unwinds.  A pending
+         * reader still owns its buffers until it returns the partial input. */
+        if (coctx == u->read_co_ctx) {
+            waiter = u->write_co_ctx;
+            u->read_co_ctx = NULL;
+            u->read_waiting = 0;
+            ngx_http_lua_socket_tcp_finalize_read_part(r, u);
+
+        } else {
+            waiter = u->read_co_ctx;
+            u->write_co_ctx = NULL;
+            u->write_waiting = 0;
+            if (r->connection->read->timer_set) {
+                ngx_del_timer(r->connection->read);
+            }
+        }
+
+        coctx->data = NULL;
+        ngx_http_lua_socket_tcp_finalize_write_part(r, u);
+        ngx_http_lua_socket_unlink_downstream(r, u);
+        u->peer.connection = NULL;
+
+        waiter->sleep.handler = ngx_http_lua_socket_closed_handler;
+        waiter->sleep.data = waiter;
+        waiter->sleep.log = r->connection->log;
+        ngx_add_timer(&waiter->sleep, 0);
+        return;
+    }
+
+    ngx_http_lua_socket_tcp_finalize(r, u);
 }
 
 
