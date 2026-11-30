@@ -325,7 +325,8 @@ struct ngx_http_lua_main_conf_s {
     ngx_int_t            busy_buf_ptr_count;
 #endif
 
-    ngx_int_t            host_var_index;
+    ngx_int_t                 host_var_index;
+    ngx_http_get_variable_pt  pipe_handler;
 
     ngx_flag_t           set_sa_restart;
 
