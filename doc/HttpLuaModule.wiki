@@ -6330,7 +6330,7 @@ See also [[#ngx.shared.DICT|ngx.shared.DICT]].
 
 Retrieves the remaining TTL (time-to-live in seconds) of a key-value pair in the shm-based dictionary [[#ngx.shared.DICT|ngx.shared.DICT]]. Returns the TTL as a number if the operation is successfully completed or <code>nil</code> and an error message otherwise.
 
-If the key does not exist (or has already expired), this method will return <code>nil</code> and the error string <code>"not found"</code>.
+If the key does not exist, this method will return <code>nil</code> and the error string <code>"not found"</code>. A key that has expired but has not been removed from the dictionary yet returns a negative TTL.
 
 The TTL is originally determined by the <code>exptime</code> argument of the [[#ngx.shared.DICT.set|set]], [[#ngx.shared.DICT.add|add]], [[#ngx.shared.DICT.replace|replace]] (and the likes) methods. It has a time resolution of <code>0.001</code> seconds. A value of <code>0</code> means that the item will never expire.
 

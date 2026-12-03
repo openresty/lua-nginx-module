@@ -2002,6 +2002,7 @@ long
 ngx_http_lua_ffi_shdict_get_ttl(ngx_shm_zone_t *zone, u_char *key,
     size_t key_len)
 {
+    long                         ttl;
     uint32_t                     hash;
     uint64_t                     now;
     uint64_t                     expires;
@@ -2036,7 +2037,19 @@ ngx_http_lua_ffi_shdict_get_ttl(ngx_shm_zone_t *zone, u_char *key,
     tp = ngx_timeofday();
     now = (uint64_t) tp->sec * 1000 + tp->msec;
 
-    return expires - now;
+    ttl = expires - now;
+
+    /*
+     * an entry that has expired but has not been removed yet gets a negative
+     * ttl: skip 0, which means "never expires", and NGX_DECLINED, which means
+     * "not found"
+     */
+
+    if (ttl == 0 || ttl == NGX_DECLINED) {
+        ttl--;
+    }
+
+    return ttl;
 }
 
 
