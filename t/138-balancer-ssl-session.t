@@ -24,6 +24,29 @@ our $servers = qq{
     }
 };
 
+our $locations = q{
+    proxy_ssl_server_name on;
+    proxy_ssl_name origin.test;
+    proxy_http_version 1.0;
+    proxy_set_header Connection close;
+
+    location = /a { proxy_pass https://dynamic; }
+    location = /b { proxy_pass https://dynamic; }
+    location = /c {
+        proxy_ssl_ciphers DEFAULT;
+        proxy_pass https://dynamic;
+    }
+    location = /t {
+        content_by_lua_block {
+            for _, path in ipairs({"/a", "/b", "/c", "/a", "/c"}) do
+                local res = ngx.location.capture(path)
+                assert(res.status == 200, res.status)
+                ngx.print(res.body)
+            end
+        }
+    }
+};
+
 repeat_each(1);
 plan tests => repeat_each() * blocks() * 3;
 no_long_string();
@@ -116,5 +139,27 @@ $config
 GET /t
 --- response_body chomp
 ......
+--- no_error_log
+[error]
+
+
+=== TEST 4: TLSv1.2 shares sessions only across locations with the same TLS context
+--- http_config eval: $::servers
+--- config eval: "proxy_ssl_protocols TLSv1.2;" . $::locations
+--- request
+GET /t
+--- response_body chomp
+.r.rr
+--- no_error_log
+[error]
+
+
+=== TEST 5: TLSv1.3 shares sessions only across locations with the same TLS context
+--- http_config eval: $::servers
+--- config eval: "proxy_ssl_protocols TLSv1.3;" . $::locations
+--- request
+GET /t
+--- response_body chomp
+.r.rr
 --- no_error_log
 [error]

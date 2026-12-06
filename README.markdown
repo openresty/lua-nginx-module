@@ -2862,7 +2862,7 @@ balancer_ssl_session_cache
 
 Limits the number of TLS sessions that each worker keeps for peers selected by `ngx.balancer.set_current_peer()` in this upstream. Zero disables the cache. Reusing a TLS session still opens a new TCP connection; the proxy's upstream session reuse setting must be enabled.
 
-Sessions are isolated by peer and local addresses, TLS name, offered ALPN and configuration. Connections with a client certificate or a Lua upstream certificate or verification handler perform a full handshake. The least recently used session is evicted when the cache is full.
+Sessions can be reused across locations in the same upstream group when the TLS context, peer and local addresses, SNI, upstream TLS name and offered ALPN match. Connections with a client certificate or a Lua upstream certificate or verification handler perform a full handshake. The least recently used session is evicted when the cache is full.
 
 [Back to TOC](#directives)
 
