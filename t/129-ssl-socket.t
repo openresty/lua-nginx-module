@@ -71,8 +71,10 @@ sub resolve ($$) {
 our $DSTRootCertificate = read_file("t/cert/dst-ca.crt");
 our $EquifaxRootCertificate = read_file("t/cert/equifax.crt");
 our $TestCertificate = read_file("t/cert/test.crt");
+our $TestCertificate2 = read_file("t/cert/test2.crt");
 our $TestCertificateKey = read_file("t/cert/test.key");
-our $TestCRL = read_file("t/cert/test.crl");
+our $TestCRL = read_file("t/cert/test-crl.crl");
+our $TestCRLCertificate = read_file("t/cert/test-crl.crt");
 
 # The init_by_lua TLS backend must listen before nginx initialization.
 our $InitSocketDir = File::Temp::tempdir('ssl-init-XXXXXX', TMPDIR => 1,
@@ -2048,7 +2050,7 @@ SSL reused session
     server {
         listen unix:$TEST_NGINX_HTML_DIR/nginx.sock ssl;
         server_name   test.com;
-        ssl_certificate ../html/test.crt;
+        ssl_certificate ../html/test-crl.crt;
         ssl_certificate_key ../html/test.key;
 
         server_tokens off;
@@ -2062,7 +2064,7 @@ SSL reused session
     server_tokens off;
     resolver $TEST_NGINX_RESOLVER ipv6=off;
     lua_ssl_crl ../html/test.crl;
-    lua_ssl_trusted_certificate ../html/test.crt;
+    lua_ssl_trusted_certificate ../html/test2.crt;
     lua_socket_log_errors off;
     location /t {
         #set $port 5000;
@@ -2133,8 +2135,10 @@ failed to send http request: closed\n";
 --- user_files eval
 ">>> test.key
 $::TestCertificateKey
->>> test.crt
-$::TestCertificate
+>>> test-crl.crt
+$TestCRLCertificate
+>>> test2.crt
+$TestCertificate2
 >>> test.crl
 $::TestCRL"
 

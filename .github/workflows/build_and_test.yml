@@ -309,6 +309,12 @@ jobs:
       - name: Run tests under ASan
         if: matrix.ASAN == '1'
         run: |
+          asan_ip_path=$(command -v ip)
+          mkdir -p "$RUNNER_TEMP/asan-system-bin"
+          printf '#!/bin/sh\nunset LD_PRELOAD\nexec "%s" "$@"\n' \
+            "$asan_ip_path" > "$RUNNER_TEMP/asan-system-bin/ip"
+          chmod +x "$RUNNER_TEMP/asan-system-bin/ip"
+          export PATH="$RUNNER_TEMP/asan-system-bin:$PATH"
           export LD_LIBRARY_PATH=$LUAJIT_LIB:$PWD/mockeagain:$LD_LIBRARY_PATH
           export PATH=$PWD/work/nginx/sbin:$PWD/openresty-devel-utils:/opt/curl/bin:$PATH
           # The ASan runtime has to come first in the preload list: ASan refuses

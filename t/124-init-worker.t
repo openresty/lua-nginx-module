@@ -459,8 +459,8 @@ warn(): Thu, 01 Jan 1970 01:34:38 GMT
 
         local function handler()
             local sock = ngx.socket.tcp()
-            local port = 80
-            local ok, err = sock:connect("agentzh.org", port)
+            local port = $TEST_NGINX_SERVER_PORT
+            local ok, err = sock:connect("localhost", port)
             if not ok then
                 say("failed to connect: ", err)
                 done = true
@@ -469,7 +469,7 @@ warn(): Thu, 01 Jan 1970 01:34:38 GMT
 
             say("connected: ", ok)
 
-            local req = "GET / HTTP/1.0\\r\\nHost: agentzh.org\\r\\nConnection: close\\r\\n\\r\\n"
+            local req = "GET /resolver-test HTTP/1.0\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n"
             -- req = "OK"
 
             local bytes, err = sock:send(req)
@@ -509,6 +509,10 @@ warn(): Thu, 01 Jan 1970 01:34:38 GMT
     ';
 
 --- config
+    location = /resolver-test {
+        return 200;
+    }
+
     location = /t {
         content_by_lua '
             local i = 0
