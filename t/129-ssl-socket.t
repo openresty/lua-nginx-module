@@ -2136,9 +2136,9 @@ failed to send http request: closed\n";
 ">>> test.key
 $::TestCertificateKey
 >>> test-crl.crt
-$TestCRLCertificate
+$::TestCRLCertificate
 >>> test2.crt
-$TestCertificate2
+$::TestCertificate2
 >>> test.crl
 $::TestCRL"
 
