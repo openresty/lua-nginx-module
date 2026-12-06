@@ -327,6 +327,7 @@ ngx_http_lua_resolve_cleanup(void *data)
     /* just to be safer */
     rctx->handler = ngx_http_lua_resolve_empty_handler;
 
+    ctx->resolver_ctx = NULL;
     ngx_resolve_name_done(rctx);
 }
 
