@@ -5251,3 +5251,60 @@ extra: timeout
 lua tcp socket resumed connect operation reuses an idle connection, releasing its spare slot
 --- no_error_log
 [error]
+
+
+
+=== TEST 93: receiveuntil timeout restores partial delimiter before keepalive
+--- config
+    location /t {
+        lua_socket_log_errors off;
+
+        content_by_lua_block {
+            local sock = assert(ngx.socket.connect("127.0.0.1",
+                                                   ngx.var.server_port))
+            sock:settimeout(1000)
+            assert(sock:send("GET /slow HTTP/1.1\r\nHost: localhost\r\n"
+                             .. "Connection: keep-alive\r\n\r\n"))
+
+            local read_headers = sock:receiveuntil("\r\n\r\n")
+            assert(read_headers())
+
+            local reader = sock:receiveuntil("\r\n")
+            sock:settimeout(100)
+            local line, err, partial = reader()
+            ngx.say("timeout: ", err, " [", partial, "]")
+
+            local ok, keepalive_err = sock:setkeepalive()
+            ngx.say("keepalive: ", ok or keepalive_err)
+
+            sock:settimeout(1000)
+            line, err = reader()
+            ngx.say("line: [", line, "] ", err)
+
+            line, err = reader()
+            ngx.say("next: [", line, "] ", err)
+
+            assert(sock:close())
+        }
+    }
+
+    location = /slow {
+        content_by_lua_block {
+            ngx.header.content_length = 14
+            ngx.print("HELLO\r")
+            ngx.flush(true)
+            ngx.sleep(0.3)
+            ngx.print("\nWORLD\r\n")
+        }
+    }
+--- request
+GET /t
+--- response_body
+timeout: timeout [HELLO]
+keepalive: unread data in buffer
+line: [] nil
+next: [WORLD] nil
+--- error_log
+lua tcp socket read until
+--- no_error_log
+[error]

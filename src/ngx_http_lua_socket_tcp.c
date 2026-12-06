@@ -137,9 +137,12 @@ static int ngx_http_lua_socket_tcp_conn_op_resume_retval_handler(
     ngx_http_request_t *r, ngx_http_lua_socket_tcp_upstream_t *u, lua_State *L);
 static int ngx_http_lua_socket_tcp_upstream_destroy(lua_State *L);
 static int ngx_http_lua_socket_downstream_destroy(lua_State *L);
-static void ngx_http_lua_socket_push_input_data(ngx_http_request_t *r,
+static ngx_int_t ngx_http_lua_socket_tcp_restore_pattern(ngx_http_request_t *r,
+    ngx_http_lua_socket_tcp_upstream_t *u,
+    ngx_http_lua_socket_compiled_pattern_t *cp);
+static ngx_int_t ngx_http_lua_socket_push_input_data(ngx_http_request_t *r,
     ngx_http_lua_ctx_t *ctx, ngx_http_lua_socket_tcp_upstream_t *u,
-    lua_State *L);
+    lua_State *L, ngx_http_lua_socket_compiled_pattern_t *cp);
 static ngx_int_t ngx_http_lua_socket_add_pending_data(ngx_http_request_t *r,
     ngx_http_lua_socket_tcp_upstream_t *u, u_char *pos, size_t len, u_char *pat,
     int prefix, int old_state);
@@ -3442,15 +3445,22 @@ ngx_http_lua_socket_tcp_receive_retval_handler(ngx_http_request_t *r,
     ngx_http_lua_socket_tcp_upstream_t *u, lua_State *L)
 {
     int                          n;
+    ngx_int_t                    rc;
     ngx_http_lua_ctx_t          *ctx;
     ngx_event_t                 *ev;
+    ngx_http_lua_loc_conf_t     *llcf;
 
-    ngx_http_lua_loc_conf_t             *llcf;
+    ngx_http_lua_socket_compiled_pattern_t  *cp;
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "lua tcp socket receive return value handler");
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_lua_module);
+
+    cp = NULL;
+    if (u->input_filter_ctx != NULL && u->input_filter_ctx != u) {
+        cp = u->input_filter_ctx;
+    }
 
 #if 1
     if (u->raw_downstream || u->body_downstream) {
@@ -3488,7 +3498,15 @@ ngx_http_lua_socket_tcp_receive_retval_handler(ngx_http_request_t *r,
         dd("u->bufs_in: %p", u->bufs_in);
 
         if (u->bufs_in) {
-            ngx_http_lua_socket_push_input_data(r, ctx, u, L);
+            rc = ngx_http_lua_socket_push_input_data(r, ctx, u, L, cp);
+            if (rc == NGX_ERROR) {
+                u->ft_type = 0;
+                u->no_close = 0;
+                ngx_http_lua_socket_tcp_finalize_read_part(r, u);
+                lua_pushnil(L);
+                lua_pushliteral(L, "no memory");
+                return 2;
+            }
 
             (void) ngx_http_lua_socket_read_error_retval_handler(r, u, L);
 
@@ -3502,7 +3520,14 @@ ngx_http_lua_socket_tcp_receive_retval_handler(ngx_http_request_t *r,
         return n + 1;
     }
 
-    ngx_http_lua_socket_push_input_data(r, ctx, u, L);
+    rc = ngx_http_lua_socket_push_input_data(r, ctx, u, L, cp);
+    if (rc == NGX_ERROR) {
+        u->no_close = 0;
+        ngx_http_lua_socket_tcp_finalize_read_part(r, u);
+        lua_pushnil(L);
+        lua_pushliteral(L, "no memory");
+        return 2;
+    }
 
     return 1;
 }
@@ -6443,10 +6468,57 @@ ngx_http_lua_socket_downstream_destroy(lua_State *L)
 }
 
 
-static void
+static ngx_int_t
+ngx_http_lua_socket_tcp_restore_pattern(ngx_http_request_t *r,
+    ngx_http_lua_socket_tcp_upstream_t *u,
+    ngx_http_lua_socket_compiled_pattern_t *cp)
+{
+    ngx_http_lua_ctx_t                *ctx;
+    ngx_chain_t                       *cl;
+    ngx_buf_t                         *b;
+    size_t                             size;
+
+    if (cp->state <= 0) {
+        return NGX_OK;
+    }
+
+    b = &u->buffer;
+    if (b->pos - b->start >= cp->state) {
+        b->pos -= cp->state;
+        u->buf_in->buf->pos = b->pos;
+        u->buf_in->buf->last = b->pos;
+
+    } else {
+        ctx = ngx_http_get_module_ctx(r, ngx_http_lua_module);
+        size = ngx_buf_size(b);
+        cl = ngx_http_lua_chain_get_free_buf(r->connection->log, r->pool,
+                                             &ctx->free_recv_bufs,
+                                             cp->state + size);
+        if (cl == NULL) {
+            return NGX_ERROR;
+        }
+
+        cl->buf->last = ngx_copy(cl->buf->last, cp->pattern.data, cp->state);
+        cl->buf->last = ngx_copy(cl->buf->last, b->pos, size);
+        u->buf_in->next = ctx->free_recv_bufs;
+        ctx->free_recv_bufs = u->buf_in;
+        u->bufs_in = cl;
+        u->buf_in = cl;
+        u->buffer = *cl->buf;
+        cl->buf->last = cl->buf->pos;
+    }
+
+    /* The next reader will match the restored bytes from the beginning. */
+    cp->state = 0;
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
 ngx_http_lua_socket_push_input_data(ngx_http_request_t *r,
     ngx_http_lua_ctx_t *ctx, ngx_http_lua_socket_tcp_upstream_t *u,
-    lua_State *L)
+    lua_State *L, ngx_http_lua_socket_compiled_pattern_t *cp)
 {
     ngx_chain_t             *cl;
     ngx_chain_t            **ll;
@@ -6457,8 +6529,6 @@ ngx_http_lua_socket_push_input_data(ngx_http_request_t *r,
     ngx_buf_t               *b;
     size_t                   nbufs;
     luaL_Buffer              luabuf;
-
-    ngx_http_lua_socket_compiled_pattern_t  *cp;
 
     dd("bufs_in: %p, buf_in: %p", u->bufs_in, u->buf_in);
 
@@ -6489,15 +6559,12 @@ ngx_http_lua_socket_push_input_data(ngx_http_request_t *r,
 
     if (u->peer.connection == NULL
         && u->ft_type == NGX_HTTP_LUA_SOCKET_FT_CLOSED
-        && u->input_filter_ctx && u->input_filter_ctx != u)
+        && cp != NULL && cp->state > 0)
     {
-        cp = u->input_filter_ctx;
-        if (cp->state > 0) {
-            luaL_addlstring(&luabuf, (char *) cp->pattern.data, cp->state);
+        luaL_addlstring(&luabuf, (char *) cp->pattern.data, cp->state);
 #if (DDEBUG) || (NGX_DTRACE)
-            size += cp->state;
+        size += cp->state;
 #endif
-        }
     }
 
     luaL_pushresult(&luabuf);
@@ -6530,6 +6597,14 @@ ngx_http_lua_socket_push_input_data(ngx_http_request_t *r,
         u->buf_in->buf->last = u->buffer.pos;
         u->buf_in->buf->pos = u->buffer.pos;
     }
+
+    if (cp != NULL
+        && (!u->ft_type || (u->ft_type & NGX_HTTP_LUA_SOCKET_FT_TIMEOUT)))
+    {
+        return ngx_http_lua_socket_tcp_restore_pattern(r, u, cp);
+    }
+
+    return NGX_OK;
 }
 
 
