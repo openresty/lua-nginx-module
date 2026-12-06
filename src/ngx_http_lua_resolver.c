@@ -12,16 +12,18 @@ typedef struct {
 
 
 typedef struct {
-    ngx_http_request_t              *request;
-    ngx_http_lua_co_ctx_t           *coctx;
-    ngx_http_lua_resolver_result_t  *result;
-    unsigned                         ipv4:1;
-    unsigned                         ipv6:1;
+    ngx_http_request_t               *request;
+    ngx_http_lua_co_ctx_t            *coctx;
+    ngx_http_lua_resolver_result_t   *result;
+    ngx_event_t                       cancel_event;
+    unsigned                          ipv4:1;
+    unsigned                          ipv6:1;
 } ngx_http_lua_resolver_ctx_t;
 
 
 static void ngx_http_lua_resolver_handler(ngx_resolver_ctx_t *rctx);
 static void ngx_http_lua_resolver_cleanup(void *data);
+static void ngx_http_lua_resolver_cancel(ngx_event_t *ev);
 
 
 int
@@ -32,7 +34,7 @@ ngx_http_lua_ffi_resolver_resolve(ngx_http_request_t *r, const u_char *hostname,
     ngx_http_lua_co_ctx_t           *coctx;
     ngx_http_core_loc_conf_t        *clcf;
     ngx_resolver_ctx_t              *rctx;
-    ngx_http_lua_resolver_ctx_t      *ctx;
+    ngx_http_lua_resolver_ctx_t     *ctx;
     ngx_http_lua_resolver_result_t   result;
 
 #if (NGX_HAVE_INET6)
@@ -94,8 +96,8 @@ ngx_http_lua_ffi_resolver_resolve(ngx_http_request_t *r, const u_char *hostname,
         return NGX_ERROR;
     }
 
-    ctx = ngx_alloc(sizeof(ngx_http_lua_resolver_ctx_t) + hostname_len,
-                    r->connection->log);
+    ctx = ngx_calloc(sizeof(ngx_http_lua_resolver_ctx_t) + hostname_len,
+                     r->connection->log);
     if (ctx == NULL) {
         ngx_resolve_name_done(rctx);
         *len = ngx_snprintf(buf, *len, "no memory") - buf;
@@ -111,6 +113,10 @@ ngx_http_lua_ffi_resolver_resolve(ngx_http_request_t *r, const u_char *hostname,
     ctx->result = &result;
     ctx->ipv4 = ipv4 != 0;
     ctx->ipv6 = ipv6 != 0;
+
+    ctx->cancel_event.handler = ngx_http_lua_resolver_cancel;
+    ctx->cancel_event.data = rctx;
+    ctx->cancel_event.log = ngx_cycle->log;
 
     /* The core resolver lowercases the name in place and can keep it. */
     rctx->name.len = hostname_len;
@@ -134,6 +140,11 @@ ngx_http_lua_ffi_resolver_resolve(ngx_http_request_t *r, const u_char *hostname,
     if (result.rc == NGX_AGAIN) {
         /* A pending callback must not use the caller's scratch buffers. */
         ctx->result = NULL;
+
+        if (ctx->coctx == NULL) {
+            ngx_post_event(&ctx->cancel_event, &ngx_posted_events);
+        }
+
         return NGX_AGAIN;
     }
 
@@ -203,7 +214,12 @@ ngx_http_lua_resolver_handler(ngx_resolver_ctx_t *rctx)
 
         if (coctx != NULL) {
             result->rc = ngx_http_lua_resolver_result(rctx, ctx, result->buf,
-                                                     result->len);
+                                                      result->len);
+
+        } else {
+            *result->len = ngx_snprintf(result->buf, *result->len,
+                                        "resolver lookup canceled")
+                           - result->buf;
         }
 
         ngx_resolve_name_done(rctx);
@@ -211,6 +227,10 @@ ngx_http_lua_resolver_handler(ngx_resolver_ctx_t *rctx)
     }
 
     if (coctx == NULL) {
+        if (ctx->cancel_event.posted) {
+            ngx_delete_posted_event(&ctx->cancel_event);
+        }
+
         ngx_resolve_name_done(rctx);
         ngx_free(ctx);
         return;
@@ -243,10 +263,28 @@ ngx_http_lua_resolver_cleanup(void *data)
     ngx_http_lua_resolver_ctx_t  *ctx;
     ngx_http_lua_co_ctx_t        *coctx = data;
 
-    /* Let the resolver callback free the context, even if the core is
-     * already dispatching callbacks for this name. */
     ctx = ngx_http_lua_get_co_ctx_data(coctx);
     ctx->coctx = NULL;
+    coctx->data = NULL;
+
+    /* A resolver callback may still be walking the list of waiters. */
+    if (ctx->result == NULL) {
+        ngx_post_event(&ctx->cancel_event, &ngx_posted_events);
+    }
+}
+
+
+static void
+ngx_http_lua_resolver_cancel(ngx_event_t *ev)
+{
+    ngx_resolver_ctx_t           *rctx = ev->data;
+    ngx_http_lua_resolver_ctx_t  *ctx = rctx->data;
+
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, ev->log, 0,
+                   "lua resolver canceled lookup");
+
+    ngx_resolve_name_done(rctx);
+    ngx_free(ctx);
 }
 
 /* vi:set ft=c ts=4 sw=4 et fdm=marker: */
