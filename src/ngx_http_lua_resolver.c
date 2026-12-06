@@ -21,6 +21,8 @@ typedef struct {
 } ngx_http_lua_resolver_ctx_t;
 
 
+static ngx_flag_t ngx_http_lua_resolver_is_literal(const u_char *hostname,
+    size_t len);
 static void ngx_http_lua_resolver_handler(ngx_resolver_ctx_t *rctx);
 static void ngx_http_lua_resolver_cleanup(void *data);
 static void ngx_http_lua_resolver_cancel(ngx_event_t *ev);
@@ -36,10 +38,6 @@ ngx_http_lua_ffi_resolver_resolve(ngx_http_request_t *r, const u_char *hostname,
     ngx_resolver_ctx_t              *rctx;
     ngx_http_lua_resolver_ctx_t     *ctx;
     ngx_http_lua_resolver_result_t   result;
-
-#if (NGX_HAVE_INET6)
-    struct in6_addr                  in6;
-#endif
 
     if (r == NULL) {
         return NGX_HTTP_LUA_FFI_NO_REQ_CTX;
@@ -69,15 +67,7 @@ ngx_http_lua_ffi_resolver_resolve(ngx_http_request_t *r, const u_char *hostname,
         return NGX_ERROR;
     }
 
-    if (ngx_inet_addr((u_char *) hostname, hostname_len) != INADDR_NONE
-        || (hostname_len == sizeof("255.255.255.255") - 1
-            && ngx_memcmp(hostname, "255.255.255.255", hostname_len) == 0)
-#if (NGX_HAVE_INET6)
-        || ngx_inet6_addr((u_char *) hostname, hostname_len, in6.s6_addr)
-           == NGX_OK
-#endif
-       )
-    {
+    if (ngx_http_lua_resolver_is_literal(hostname, hostname_len)) {
         *len = ngx_snprintf(buf, *len, "%*s", hostname_len, hostname) - buf;
         return NGX_OK;
     }
@@ -154,6 +144,114 @@ ngx_http_lua_ffi_resolver_resolve(ngx_http_request_t *r, const u_char *hostname,
 
     ngx_free(ctx);
     return result.rc;
+}
+
+
+static ngx_flag_t
+ngx_http_lua_resolver_parse_ipv4(const u_char *hostname, size_t len,
+    in_addr_t *addr)
+{
+    size_t         n;
+    const u_char  *p, *dot, *end;
+
+    if (len < sizeof("0.0.0.0") - 1 || len > sizeof("255.255.255.255") - 1) {
+        return 0;
+    }
+
+    *addr = ngx_inet_addr((u_char *) hostname, len);
+    if (*addr == INADDR_NONE) {
+        return len == sizeof("255.255.255.255") - 1
+               && ngx_memcmp(hostname, "255.255.255.255", len) == 0;
+    }
+
+    /* ngx_inet_addr checks the values but accepts empty and padded octets. */
+    end = hostname + len;
+    for (p = hostname; p < end; p = dot + 1) {
+        dot = memchr(p, '.', end - p);
+        n = (dot != NULL ? dot : end) - p;
+
+        if (n == 0 || n > 3 || (n > 1 && *p == '0')) {
+            return 0;
+        }
+
+        if (dot == NULL) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+static ngx_flag_t
+ngx_http_lua_resolver_is_literal(const u_char *hostname, size_t len)
+{
+    in_addr_t         addr;
+
+#if (NGX_HAVE_INET6)
+    size_t            prefix_len;
+    u_char           *dst, text[NGX_INET6_ADDRSTRLEN];
+    const u_char     *p, *end, *suffix;
+    struct in6_addr   in6;
+#endif
+
+    if (ngx_http_lua_resolver_parse_ipv4(hostname, len, &addr)) {
+        return 1;
+    }
+
+#if (NGX_HAVE_INET6)
+    if (len < 2 || len > sizeof(text) || memchr(hostname, ':', len) == NULL
+        || (hostname[0] == ':' && hostname[1] != ':')
+        || (hostname[len - 1] == ':' && hostname[len - 2] != ':'))
+    {
+        return 0;
+    }
+
+    if (memchr(hostname, '.', len) == NULL) {
+        if (ngx_inet6_addr((u_char *) hostname, len, in6.s6_addr) == NGX_OK) {
+            return 1;
+        }
+
+        if (hostname[len - 1] != ':') {
+            return 0;
+        }
+
+        /* Expand a sole trailing :: when it stands for one zero group. */
+        end = hostname + len - 2;
+        for (p = hostname; p < end; p++) {
+            if (p[0] == ':' && p[1] == ':') {
+                return 0;
+            }
+        }
+
+        ngx_memcpy(text, hostname, len - 1);
+        text[len - 1] = '0';
+        return ngx_inet6_addr(text, len, in6.s6_addr) == NGX_OK;
+    }
+
+    /* Validate the dotted suffix and feed it to ngx_inet6_addr in hex form.
+     * This also avoids confusing 255.255.255.255 with INADDR_NONE. */
+    end = hostname + len;
+    for (suffix = end; suffix > hostname && suffix[-1] != ':'; suffix--) {
+        /* void */
+    }
+
+    prefix_len = suffix - hostname;
+    if (prefix_len == 0 || prefix_len > sizeof(text) - (sizeof("ffff:ffff") - 1)
+        || !ngx_http_lua_resolver_parse_ipv4(suffix, end - suffix, &addr))
+    {
+        return 0;
+    }
+
+    addr = ntohl(addr);
+    dst = ngx_cpymem(text, hostname, prefix_len);
+    dst = ngx_sprintf(dst, "%uxi:%uxi", (ngx_uint_t) (addr >> 16),
+                      (ngx_uint_t) (addr & 0xffff));
+
+    return ngx_inet6_addr(text, dst - text, in6.s6_addr) == NGX_OK;
+#else
+    return 0;
+#endif
 }
 
 
