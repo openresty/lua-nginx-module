@@ -549,6 +549,17 @@ static ngx_command_t ngx_http_lua_cmds[] = {
       offsetof(ngx_http_lua_srv_conf_t, balancer.max_cached),
       NULL },
 
+#if (NGX_HTTP_SSL)
+
+    { ngx_string("balancer_ssl_session_cache"),
+      NGX_HTTP_UPS_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_num_slot,
+      NGX_HTTP_SRV_CONF_OFFSET,
+      offsetof(ngx_http_lua_srv_conf_t, balancer.ssl_session_cache_size),
+      NULL },
+
+#endif
+
     { ngx_string("lua_socket_keepalive_timeout"),
       NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF
           |NGX_HTTP_LIF_CONF|NGX_CONF_TAKE1,
@@ -1340,6 +1351,10 @@ ngx_http_lua_create_srv_conf(ngx_conf_t *cf)
 
     lscf->srv.server_rewrite_src_ref = LUA_REFNIL;
     lscf->balancer.src_ref = LUA_REFNIL;
+#if (NGX_HTTP_SSL)
+    lscf->balancer.ssl_session_cache_size = NGX_CONF_UNSET_UINT;
+#endif
+
     lscf->balancer.max_cached = NGX_CONF_UNSET_UINT;
     return lscf;
 }
