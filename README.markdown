@@ -1189,6 +1189,7 @@ Directives
 * [balancer_by_lua_block](#balancer_by_lua_block)
 * [balancer_by_lua_file](#balancer_by_lua_file)
 * [balancer_keepalive](#balancer_keepalive)
+* [balancer_ssl_session_cache](#balancer_ssl_session_cache)
 * [lua_need_request_body](#lua_need_request_body)
 * [ssl_client_hello_by_lua_block](#ssl_client_hello_by_lua_block)
 * [ssl_client_hello_by_lua_file](#ssl_client_hello_by_lua_file)
@@ -2847,6 +2848,21 @@ can open. The connections parameter should be set to a number small enough to
 let upstream servers process new incoming connections as well.
 
 This directive was first introduced in the `v0.10.21` release.
+
+[Back to TOC]
+
+balancer_ssl_session_cache
+--------------------------
+
+**syntax:** *balancer_ssl_session_cache entries;*
+
+**default:** *balancer_ssl_session_cache 256;*
+
+**context:** *upstream*
+
+Limits the number of TLS sessions that each worker keeps for peers selected by `ngx.balancer.set_current_peer()` in this upstream. Zero disables the cache. Reusing a TLS session still opens a new TCP connection; the proxy's upstream session reuse setting must be enabled.
+
+Sessions can be reused across locations in the same upstream group when the TLS context, peer and local addresses, SNI, upstream TLS name and offered ALPN match. Connections with a client certificate or a Lua upstream certificate or verification handler perform a full handshake. The least recently used session is evicted when the cache is full.
 
 [Back to TOC](#directives)
 
