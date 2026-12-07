@@ -4102,6 +4102,7 @@ Nginx API for Lua
 * [tcpsock:setoption](#tcpsocksetoption)
 * [tcpsock:setkeepalive](#tcpsocksetkeepalive)
 * [tcpsock:getreusedtimes](#tcpsockgetreusedtimes)
+* [tcpsock:getbytes](#tcpsockgetbytes)
 * [tcpsock:getsslpointer](#tcpsockgetsslpointer)
 * [tcpsock:getsslctx](#tcpsockgetsslctx)
 * [tcpsock:getsslsession](#tcpsockgetsslsession)
@@ -8948,6 +8949,15 @@ This method returns the (successfully) reused times for the current connection. 
 If the current connection does not come from the built-in connection pool, then this method always returns `0`, that is, the connection has never been reused (yet). If the connection comes from the connection pool, then the return value is always non-zero. So this method can also be used to determine if the current connection comes from the pool.
 
 This feature was first introduced in the `v0.5.0rc1` release.
+
+[Back to TOC](#nginx-api-for-lua)
+
+tcpsock:getbytes
+----------------
+
+**syntax:** *sent, received = tcpsock:getbytes()*
+
+Returns the plaintext bytes written to and read from an outgoing TCP cosocket. Partial transfers and buffered reads count. The counters reset on each connection attempt and remain available after close or keepalive. The Lua method is provided by lua-resty-core.
 
 [Back to TOC](#nginx-api-for-lua)
 
