@@ -4,7 +4,7 @@ use Test::Nginx::Socket::Lua;
 
 #repeat_each(2);
 
-plan tests => repeat_each() * (blocks() * 4 + 35);
+plan tests => repeat_each() * (blocks() * 4 + 37);
 
 our $HtmlDir = html_dir;
 
@@ -2523,8 +2523,11 @@ timeout
 
 
 === TEST 43: conn queuing: client aborting while connect operation is queued
+--- no_http2
+--- no_http3
 --- config
     location /t {
+        lua_check_client_abort on;
         set $port $TEST_NGINX_MEMCACHED_PORT;
 
         content_by_lua_block {
@@ -2545,6 +2548,10 @@ GET /t
 --- ignore_response
 --- timeout: 0.1
 --- abort
+--- wait: 0.1
+--- error_log
+client prematurely closed connection
+lua tcp socket abort queueing
 --- no_error_log
 [error]
 --- curl_error eval
@@ -3718,9 +3725,12 @@ lua tcp socket queue connect operation for connection pool "cancel_queued"
             local w1 = waiter("w1")
             local w2 = waiter("w2")
 
-            -- runs once this thread sleeps below: its 1ms keepalive timer
-            -- is then ahead of the sleep timer, and both expire in this
-            -- cycle before w1's posted resumption runs
+            -- Start the handoff from the timer phase. With poll, a request
+            -- can start in the posted event phase, after timers have run.
+            ngx.sleep(0.01)
+
+            -- Both timers expire in the current timer phase before w1's
+            -- posted resumption runs.
             local spinner = ngx.thread.spawn(function()
                 coroutine.yield()
 
@@ -4360,6 +4370,10 @@ lua tcp socket abort queueing
 
             local w1 = waiter("w1")
             local w2 = waiter("w2")
+
+            -- Start the handoff in the timer phase, before posted events.
+            ngx.sleep(0.01)
+
             local spinner = ngx.thread.spawn(function()
                 coroutine.yield()
                 assert(holder1:setkeepalive(1))
@@ -5155,6 +5169,7 @@ lua tcp socket queue connect operation for connection pool "legacy_replaces_idle
                                                     pool_size = 1, backlog = 1}))
             assert(idle:setkeepalive())
 
+            local queued = require("ngx.semaphore").new()
             assert(ngx.timer.at(0, function()
                 local holder = assert(ngx.socket.connect("127.0.0.1", port,
                                                          opts))
@@ -5166,14 +5181,15 @@ lua tcp socket queue connect operation for connection pool "legacy_replaces_idle
                     end)
                 end
 
+                queued:post()
                 ngx.sleep(10)
                 holder:close()
             end))
 
-            -- let the timer queue its connects
-            ngx.sleep(0.05)
+            assert(queued:wait(1))
+            ngx.header.content_length = 3
             ngx.say("ok")
-            ngx.eof()
+            assert(ngx.flush(true))
 
             -- the worker exits at once, with both connects still queued
             ffi.C.kill(ffi.C.getpid(), 15)

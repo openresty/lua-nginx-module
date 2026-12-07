@@ -197,14 +197,16 @@ Content-Length: 8
             local sock = assert(ngx.socket.connect("127.0.0.1", ngx.var.server_port))
             assert(sock:send("GET /cancel HTTP/1.1\r\nHost: localhost\r\n\r\n"))
             wait_for("ready")
-            assert(sock:send(string.rep("raw bytes", 12000)))
+            local payload = string.rep("raw bytes", tonumber(ngx.var.arg_chunks))
+            assert(sock:send(payload))
             assert(sock:close())
             wait_for("closed")
             ngx.say("detached raw socket closed")
         }
     }
---- request
-GET /t
+--- request eval
+# mockeagain transports one byte at a time.
+"GET /t?chunks=" . ($ENV{MOCKEAGAIN} ? 128 : 12000)
 --- response_body
 detached raw socket closed
 --- no_error_log
@@ -735,7 +737,8 @@ pipeline TLS shutdown 512
             assert(sock:receive() == "HTTP/1.1 100 Continue")
             assert(sock:receive() == "")
             assert(sock:send("12345678PING"))
-            assert(sock:receive() == "HTTP/1.1 101 Switching Protocols")
+            local status = assert(sock:receive())
+            assert(status == "HTTP/1.1 101 Switching Protocols", status)
             while assert(sock:receive()) ~= "" do end
             ngx.say(assert(sock:receive(4)))
         }
@@ -746,7 +749,10 @@ GET /t
 PING
 --- no_error_log
 [error]
---- skip_eval: 3: !$main::HaveProxy
+--- skip_eval
+3: !$main::HaveProxy || ($ENV{MOCKEAGAIN} // "") =~ /w/i
+# Forced short writes break the interim 100 response and can let the core
+# proxy send upgraded data before it has flushed the rest of the 101 headers.
 
 
 
@@ -812,6 +818,9 @@ qr{^(\*\d+) epoll add event: fd:\d+ op:1 ev:8000(?:20|00)01\n.*?^\1 http finaliz
             while tonumber(ngx.var.request_length) == start do
                 ngx.sleep(0.01)
             end
+            -- Let the abort monitor finish reading the pipelined headers,
+            -- including when mockeagain delivers just one byte per event.
+            ngx.sleep(0.05)
             ngx.print("B")
         }
     }
@@ -916,6 +925,7 @@ p
             local body = assert(ngx.req.socket())
             local reader = ngx.thread.spawn(function() return body:receive(4) end)
             assert(ngx.thread.kill(reader))
+            assert(ngx.shared.upload:set("ready", true))
             while not ngx.shared.upload:get("sent") do
                 ngx.sleep(0.01)
             end
@@ -939,14 +949,19 @@ p
 
     location = /t {
         content_by_lua_block {
-            ngx.shared.upload:delete("sent")
+            local state = ngx.shared.upload
+            state:delete("ready")
+            state:delete("sent")
             local sock = assert(ngx.socket.connect("127.0.0.1", ngx.var.server_port))
             assert(sock:send("POST /cancel HTTP/1.1\r\nHost: localhost\r\n"
-                             .. "Content-Length: 4\r\nExpect: 100-continue\r\n\r\n"))
-            assert(sock:receive() == "HTTP/1.1 100 Continue")
-            assert(sock:receive() == "")
+                             .. "Content-Length: 4\r\n\r\n"))
+            local deadline = ngx.now() + 1
+            while not state:get("ready") do
+                assert(ngx.now() < deadline, "body reader was not canceled")
+                ngx.sleep(0.01)
+            end
             assert(sock:send("1234"))
-            assert(ngx.shared.upload:set("sent", true))
+            assert(state:set("sent", true))
             assert(sock:receive() == "HTTP/1.1 200 OK")
             while assert(sock:receive()) ~= "" do end
             ngx.say(assert(sock:receive(1)))

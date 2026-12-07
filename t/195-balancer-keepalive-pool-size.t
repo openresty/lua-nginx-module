@@ -304,6 +304,7 @@ enable keepalive: nil no current peer set
     }
 --- response_body
 failed requests: 0
+--- timeout eval: $ENV{MOCKEAGAIN} ? 20 : undef
 --- no_error_log
 [error]
 [alert]

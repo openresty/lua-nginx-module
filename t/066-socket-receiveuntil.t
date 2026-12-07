@@ -8,6 +8,12 @@ plan tests => repeat_each() * (blocks() * 3);
 
 our $HtmlDir = html_dir;
 
+our $PeerCloseConfig = <<'_EOC_';
+    init_worker_by_lua_block {
+        package.loaded.receiveuntil_peer_closed = require("ngx.semaphore").new()
+    }
+_EOC_
+
 $ENV{TEST_NGINX_MEMCACHED_PORT} ||= 11211;
 
 no_long_string();
@@ -2087,6 +2093,8 @@ close: 1 nil
 
 
 === TEST 28: close socket after receiveuntil iterator is GC'ed following a successful read
+--- http_config eval
+$::PeerCloseConfig
 --- config
     location /t {
         content_by_lua_block {
@@ -2126,6 +2134,7 @@ close: 1 nil
 
             ok, err = sock:close()
             ngx.say("close: ", ok, " ", err)
+            assert(package.loaded.receiveuntil_peer_closed:wait(2))
         }
     }
 
@@ -2134,8 +2143,16 @@ close: 1 nil
         lua_http10_buffering off;
         content_by_lua_block {
             ngx.print("hello")
-            ngx.flush(true)
-            ngx.sleep(0.2)
+            assert(ngx.flush(true))
+
+            -- Keep the response open until the cosocket closes explicitly.
+            local peer = assert(ngx.req.socket(true))
+            peer:settimeout(2000)
+            local data, err = peer:receive(1)
+            assert(data == nil and err == "closed", err)
+        }
+        log_by_lua_block {
+            package.loaded.receiveuntil_peer_closed:post()
         }
     }
 --- request
@@ -2205,6 +2222,8 @@ close: 1 nil
 
 
 === TEST 30: close socket after receiveuntil iterator is GC'ed following a timeout
+--- http_config eval
+$::PeerCloseConfig
 --- config
     location /t {
         lua_socket_log_errors off;
@@ -2252,6 +2271,7 @@ close: 1 nil
 
             ok, err = sock:close()
             ngx.say("close: ", ok, " ", err)
+            assert(package.loaded.receiveuntil_peer_closed:wait(2))
         }
     }
 
@@ -2259,8 +2279,16 @@ close: 1 nil
         lua_http10_buffering off;
         content_by_lua_block {
             ngx.print("abc")
-            ngx.flush(true)
-            ngx.sleep(0.3)
+            assert(ngx.flush(true))
+
+            -- Leave the delimiter incomplete until the cosocket times out.
+            local peer = assert(ngx.req.socket(true))
+            peer:settimeout(2000)
+            local data, err = peer:receive(1)
+            assert(data == nil and err == "closed", err)
+        }
+        log_by_lua_block {
+            package.loaded.receiveuntil_peer_closed:post()
         }
     }
 --- request
