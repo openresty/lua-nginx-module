@@ -5,8 +5,8 @@
 # the parent's error_wakeup() could incorrectly try to wake up the still-running
 # subrequest, causing undefined behavior.
 #
-# Reproduction: timeout 2 curl -i --http2 -k https://localhost:8443/delay/5
-# The parent times out after 2s but the subrequest is still sleeping for 5s.
+# curl_options is a single argument, so use -m0.9 for the 0.9s timeout.
+# Leave time after the client exits for the 1.5s subrequests to finish.
 
 use Test::Nginx::Socket::Lua;
 use Cwd qw(abs_path realpath);
@@ -16,7 +16,7 @@ log_level('info');
 
 repeat_each(2);
 
-plan tests => repeat_each() * (blocks() * 9 + 2);
+plan tests => repeat_each() * (blocks() * 9 + 9);
 
 #no_diff();
 no_long_string();
@@ -28,7 +28,7 @@ __DATA__
 --- config
     location /delay {
         content_by_lua_block {
-            ngx.log(ngx.INFO, "Parent request started, issuing subrequest with 3s delay")
+            ngx.log(ngx.INFO, "Parent request started, issuing subrequest")
             local res = ngx.location.capture("/sub_delay")
             ngx.log(ngx.INFO, "Parent request finished, got response from subrequest")
             ngx.say("parent: ", res.body)
@@ -37,24 +37,26 @@ __DATA__
 
     location /sub_delay {
         content_by_lua_block {
-            ngx.log(ngx.INFO, "Subrequest started, sleeping for 3 seconds")
-            ngx.sleep(3)
-            ngx.log(ngx.INFO, "Subrequest woke up after 3 seconds")
-            ngx.say("subreq completed after 3s delay")
+            ngx.log(ngx.INFO, "Subrequest started")
+            ngx.sleep(1.5)
+            ngx.log(ngx.INFO, "Subrequest woke up")
+            ngx.say("subreq completed")
         }
     }
 --- http2
 --- request
 GET /delay
+--- curl_options: -m0.9
 --- timeout: 1
 --- abort
+--- wait: 0.9
 --- ignore_response
 --- curl_error: (28) Operation timed out
 --- error_log
-Parent request started, issuing subrequest with 3s delay
-Subrequest started, sleeping for 3 seconds
---- shutdown_error_log
-Subrequest woke up after 3 seconds
+Parent request started, issuing subrequest
+Subrequest started
+client prematurely closed connection
+Subrequest woke up
 Parent request finished, got response from subrequest
 --- no_error_log
 [alert]
@@ -91,8 +93,8 @@ Parent request finished, got response from subrequest
 
     location /inner {
         content_by_lua_block {
-            ngx.log(ngx.INFO, "Inner subrequest started, sleeping 3s")
-            ngx.sleep(3)
+            ngx.log(ngx.INFO, "Inner subrequest started")
+            ngx.sleep(1.5)
             ngx.log(ngx.INFO, "Inner subrequest woke up")
             ngx.say("inner done")
         }
@@ -100,15 +102,17 @@ Parent request finished, got response from subrequest
 --- http2
 --- request
 GET /outer
+--- curl_options: -m0.9
 --- timeout: 1
 --- abort
+--- wait: 0.9
 --- ignore_response
 --- curl_error: (28) Operation timed out
 --- error_log
 Outer request started
 Middle subrequest started
-Inner subrequest started, sleeping 3s
---- shutdown_error_log
+Inner subrequest started
+client prematurely closed connection
 Inner subrequest woke up
 Middle subrequest completed
 Outer request completed
@@ -141,8 +145,8 @@ Outer request completed
 
     location /slow1 {
         content_by_lua_block {
-            ngx.log(ngx.INFO, "Subrequest slow1 sleeping 3s")
-            ngx.sleep(3)
+            ngx.log(ngx.INFO, "Subrequest slow1 started")
+            ngx.sleep(1.5)
             ngx.log(ngx.INFO, "Subrequest slow1 finished")
             ngx.say("slow1 done")
         }
@@ -150,8 +154,8 @@ Outer request completed
 
     location /slow2 {
         content_by_lua_block {
-            ngx.log(ngx.INFO, "Subrequest slow2 sleeping 3s")
-            ngx.sleep(3)
+            ngx.log(ngx.INFO, "Subrequest slow2 started")
+            ngx.sleep(1.5)
             ngx.log(ngx.INFO, "Subrequest slow2 finished")
             ngx.say("slow2 done")
         }
@@ -160,15 +164,17 @@ Outer request completed
 --- http2
 --- request
 GET /parallel
+--- curl_options: -m0.9
 --- timeout: 1
 --- abort
+--- wait: 0.9
 --- ignore_response
 --- curl_error: (28) Operation timed out
 --- error_log
 Starting parallel subrequests
-Subrequest slow1 sleeping 3s
-Subrequest slow2 sleeping 3s
---- shutdown_error_log
+Subrequest slow1 started
+Subrequest slow2 started
+client prematurely closed connection
 Subrequest slow1 finished
 Subrequest slow2 finished
 Parallel subrequests completed

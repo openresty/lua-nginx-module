@@ -27,7 +27,7 @@ our $StapScript = $t::StapThread::StapScript;
 
 repeat_each(2);
 
-plan tests => repeat_each() * (blocks() * 4 + 19);
+plan tests => repeat_each() * (blocks() * 4 + 20);
 
 $ENV{TEST_NGINX_RESOLVER} ||= '8.8.8.8';
 $ENV{TEST_NGINX_MEMCACHED_PORT} ||= '11211';
@@ -785,17 +785,27 @@ on abort called
 --- config
     location = /t {
         lua_check_client_abort on;
-        content_by_lua '
-            ngx.on_abort(function () end)
+        content_by_lua_block {
+            local ok, err = ngx.on_abort(function ()
+                ngx.log(ngx.NOTICE, "on abort called after GC")
+                ngx.exit(499)
+            end)
+            if not ok then
+                error("cannot set on_abort: " .. err)
+            end
+
             collectgarbage()
             ngx.sleep(60)
-        ';
+        }
     }
 --- request
     GET /t
 --- abort
 --- timeout: 0.2
+--- wait: 0.1
 --- ignore_response
+--- error_log
+on abort called after GC
 --- no_error_log
 [error]
 [alert]

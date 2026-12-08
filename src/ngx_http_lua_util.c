@@ -46,6 +46,12 @@
 #include "ngx_http_lua_ssl_certby.h"
 #include "ngx_http_lua_ssl.h"
 #include "ngx_http_lua_log_ringbuf.h"
+#if (NGX_HTTP_LUA_HAVE_POLL)
+#include <poll.h>
+#endif
+#if (NGX_FREEBSD && defined TCP_INFO && !defined POLLRDHUP)
+#include <netinet/tcp_fsm.h>
+#endif
 #if (NGX_THREADS)
 #include "ngx_http_lua_worker_thread.h"
 #endif
@@ -134,6 +140,8 @@ static ngx_int_t ngx_http_lua_post_zombie_thread(ngx_http_request_t *r,
     ngx_http_lua_co_ctx_t *parent, ngx_http_lua_co_ctx_t *thread);
 static void ngx_http_lua_cleanup_zombie_child_uthreads(ngx_http_request_t *r,
     lua_State *L, ngx_http_lua_ctx_t *ctx, ngx_http_lua_co_ctx_t *coctx);
+static ngx_http_cleanup_t *ngx_http_lua_find_canceled_socket(
+    ngx_http_request_t *r);
 static ngx_int_t ngx_http_lua_on_abort_resume(ngx_http_request_t *r);
 static void ngx_http_lua_close_fake_request(ngx_http_request_t *r);
 static ngx_int_t ngx_http_lua_flush_pending_output(ngx_http_request_t *r,
@@ -3168,16 +3176,29 @@ ngx_http_lua_param_set(lua_State *L)
 ngx_http_lua_co_ctx_t *
 ngx_http_lua_get_co_ctx(lua_State *L, ngx_http_lua_ctx_t *ctx)
 {
-#ifdef HAVE_LUA_EXDATA2
-    return (ngx_http_lua_co_ctx_t *) lua_getexdata2(L);
-#else
     ngx_uint_t                   i;
     ngx_list_part_t             *part;
     ngx_http_lua_co_ctx_t       *coctx;
+#ifdef HAVE_LUA_EXDATA2
+    ngx_http_lua_co_ctx_t       *exdata_coctx;
+
+    exdata_coctx = (ngx_http_lua_co_ctx_t *) lua_getexdata2(L);
+    if (exdata_coctx == NULL) {
+        return NULL;
+    }
+
+    /* The exdata2 coctx is request-pool allocated and may be stale.  Do not
+     * dereference it until it matches storage owned by the current ctx. */
+    if (exdata_coctx == &ctx->entry_co_ctx) {
+        return L == ctx->entry_co_ctx.co ? exdata_coctx : NULL;
+    }
+
+#else
 
     if (L == ctx->entry_co_ctx.co) {
         return &ctx->entry_co_ctx;
     }
+#endif
 
     if (ctx->user_co_ctx == NULL) {
         return NULL;
@@ -3200,13 +3221,18 @@ ngx_http_lua_get_co_ctx(lua_State *L, ngx_http_lua_ctx_t *ctx)
             i = 0;
         }
 
+#ifdef HAVE_LUA_EXDATA2
+        if (exdata_coctx == &coctx[i]) {
+            return L == coctx[i].co ? exdata_coctx : NULL;
+        }
+#else
         if (coctx[i].co == L) {
             return &coctx[i];
         }
+#endif
     }
 
     return NULL;
-#endif
 }
 
 
@@ -3358,11 +3384,14 @@ ngx_http_lua_finalize_threads(ngx_http_request_t *r,
 
             coctx = &cc[i];
 
+            /* Plain coroutines have no registry reference, but can still
+             * own a pending timer or cosocket operation. Cancel those before
+             * their request-pool coctx is freed as well. */
+            ngx_http_lua_cleanup_pending_operation(coctx);
+
             ref = coctx->co_ref;
 
             if (ref != LUA_NOREF) {
-                ngx_http_lua_cleanup_pending_operation(coctx);
-
                 ngx_http_lua_del_thread(r, L, ctx, coctx);
 
                 ctx->uthreads--;
@@ -3422,6 +3451,48 @@ ngx_http_lua_cleanup_zombie_child_uthreads(ngx_http_request_t *r,
 
     coctx->zombie_child_threads = NULL;
     coctx->next_zombie_child_thread = &coctx->zombie_child_threads;
+}
+
+
+ngx_int_t
+ngx_http_lua_set_read_handler(ngx_http_request_t *r)
+{
+    ngx_uint_t                flags;
+    ngx_event_t              *rev;
+    ngx_http_lua_loc_conf_t  *llcf;
+
+    llcf = ngx_http_get_module_loc_conf(r, ngx_http_lua_module);
+    if (!llcf->check_client_abort) {
+        r->read_event_handler = ngx_http_block_reading;
+        return NGX_OK;
+    }
+
+    r->read_event_handler = ngx_http_lua_rd_check_broken_connection;
+
+#if (NGX_HTTP_V2)
+    if (r->stream) {
+        return NGX_OK;
+    }
+#endif
+
+    rev = r->connection->read;
+    if (!rev->active) {
+        /* Deferred accept can reach Lua before the read event is registered. */
+        flags = (ngx_event_flags & NGX_USE_CLEAR_EVENT) ? NGX_CLEAR_EVENT
+                                                        : NGX_LEVEL_EVENT;
+        if (ngx_add_event(rev, NGX_READ_EVENT, flags) != NGX_OK) {
+            return NGX_ERROR;
+        }
+    }
+
+    if (rev->ready && r->request_body && r == r->main
+        && ngx_http_lua_find_canceled_socket(r))
+    {
+        /* The old handler may have seen the read event before a redirect. */
+        ngx_post_event(rev, &ngx_posted_events);
+    }
+
+    return NGX_OK;
 }
 
 
@@ -3532,31 +3603,684 @@ ngx_http_lua_check_broken_connection(ngx_http_request_t *r, ngx_event_t *ev)
 }
 
 
+typedef struct {
+    ngx_recv_pt           recv;
+    ngx_uint_t            pipelined_request;
+    u_char               *data;
+    size_t                pos;
+    size_t                last;
+    u_char                byte;
+    unsigned              reading_byte:1;
+    unsigned              have_byte:1;
+} ngx_http_lua_pipeline_t;
+
+
+typedef struct {
+    ngx_event_t               retry;
+    ngx_http_lua_pipeline_t  *pipeline;
+    size_t                    limit;
+    unsigned                  raw:1;
+} ngx_http_lua_canceled_socket_t;
+
+
+static void
+ngx_http_lua_pipeline_cleanup(void *data)
+{
+    ngx_http_lua_pipeline_t  *p = data;
+
+    if (p->data) {
+        ngx_free(p->data);
+        p->data = NULL;
+        p->pos = 0;
+        p->last = 0;
+    }
+}
+
+
+static ngx_http_lua_pipeline_t *
+ngx_http_lua_find_pipeline(ngx_connection_t *c)
+{
+    ngx_pool_cleanup_t  *cln;
+
+    for (cln = c->pool->cleanup; cln; cln = cln->next) {
+        if (cln->handler == ngx_http_lua_pipeline_cleanup) {
+            return cln->data;
+        }
+    }
+
+    return NULL;
+}
+
+
+#if (NGX_HTTP_SSL)
+
+/* A paused TLS read must resume into the same connection-owned byte. */
+static ssize_t
+ngx_http_lua_pipeline_read_byte(ngx_connection_t *c,
+    ngx_http_lua_pipeline_t *p, ngx_http_request_t *r)
+{
+    ssize_t  n;
+
+    if (p->have_byte) {
+        return 1;
+    }
+
+    n = p->recv(c, &p->byte, 1);
+    p->reading_byte = (n == NGX_AGAIN);
+    p->have_byte = (n == 1);
+
+    return n;
+}
+
+#endif
+
+
+/* Let the HTTP parser or a raw socket read the saved bytes at its own pace. */
+static ssize_t
+ngx_http_lua_pipeline_recv(ngx_connection_t *c, u_char *buf, size_t size)
+{
+    ssize_t                   n;
+    ngx_http_log_ctx_t       *ctx;
+    ngx_http_lua_pipeline_t  *p;
+
+    p = ngx_http_lua_find_pipeline(c);
+    ngx_http_lua_assert(p != NULL);
+
+    if (size == 0) {
+        return 0;
+    }
+
+    /* The keepalive handler reads before creating the next request. */
+    ctx = c->log->data;
+    if (ctx->request == NULL && (p->pos < p->last || p->have_byte)) {
+        p->pipelined_request = c->requests + 1;
+#if (nginx_version >= 1023004)
+        /* The core also remembers pipelining when choosing lingering close. */
+        c->pipeline = 1;
+#endif
+    }
+
+#if (NGX_HTTP_SSL)
+    if (p->pos == p->last) {
+        ngx_http_lua_assert(p->reading_byte || p->have_byte);
+        n = ngx_http_lua_pipeline_read_byte(c, p, NULL);
+        if (n == NGX_AGAIN) {
+            return n;
+        }
+
+        if (n == 1) {
+            *buf = p->byte;
+            p->have_byte = 0;
+        }
+
+        c->recv = p->recv;
+        return n;
+    }
+#endif
+
+    ngx_http_lua_assert(p->pos < p->last);
+    n = ngx_min(size, p->last - p->pos);
+    ngx_memcpy(buf, p->data + p->pos, n);
+    p->pos += n;
+
+    if (p->pos == p->last) {
+        ngx_http_lua_pipeline_cleanup(p);
+        if (!p->reading_byte && !p->have_byte) {
+            c->recv = p->recv;
+        }
+    }
+
+    return n;
+}
+
+
+ngx_int_t
+ngx_http_lua_mark_pipelined_request(ngx_http_request_t *r)
+{
+    ngx_connection_t         *c;
+    ngx_http_lua_pipeline_t  *p;
+
+#ifdef NGX_HTTP_VERSION_20
+    if (r->http_version >= NGX_HTTP_VERSION_20) {
+        return NGX_DECLINED;
+    }
+#endif
+
+    c = r->connection;
+    if (r == r->main && !r->pipeline && c->requests > 1) {
+        p = ngx_http_lua_find_pipeline(c);
+        if (p && p->pipelined_request == c->requests) {
+            r->pipeline = 1;
+        }
+    }
+
+    return NGX_DECLINED;
+}
+
+
+static ngx_int_t
+ngx_http_lua_pipe_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    ngx_http_lua_main_conf_t  *lmcf;
+
+    (void) ngx_http_lua_mark_pipelined_request(r);
+    lmcf = ngx_http_get_module_main_conf(r, ngx_http_lua_module);
+    return lmcf->pipe_handler(r, v, data);
+}
+
+
+/* An error response can evaluate $pipe before nginx runs any HTTP phase. */
+ngx_int_t
+ngx_http_lua_init_pipe_variable(ngx_conf_t *cf)
+{
+    ngx_uint_t                  i;
+    ngx_hash_key_t             *keys;
+    ngx_http_variable_t        *var;
+    ngx_http_lua_main_conf_t   *lmcf;
+    ngx_http_core_main_conf_t  *cmcf;
+
+    cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
+    keys = cmcf->variables_keys->keys.elts;
+    for (i = 0; i < cmcf->variables_keys->keys.nelts; i++) {
+        var = keys[i].value;
+        if (var->name.len == sizeof("pipe") - 1
+            && ngx_strncmp(var->name.data, "pipe", sizeof("pipe") - 1) == 0)
+        {
+            lmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_lua_module);
+            lmcf->pipe_handler = var->get_handler;
+            var->get_handler = ngx_http_lua_pipe_variable;
+            return NGX_OK;
+        }
+    }
+
+    return NGX_ERROR;
+}
+
+
+static void
+ngx_http_lua_canceled_socket_cleanup(void *data)
+{
+    ngx_http_lua_canceled_socket_t  *cs = data;
+
+    ngx_http_request_t  *r;
+
+    if (cs->retry.timer_set) {
+        ngx_del_timer(&cs->retry);
+    }
+
+    r = cs->retry.data;
+#if (nginx_version < 1007011)
+    if (!cs->raw && r->request_body->rest > 0) {
+        /* These cores have no reading_body flag. Wake the keepalive handler
+         * to close the connection if the request finishes before the drain. */
+        r->header_in->pos = r->header_in->last;
+        r->connection->close = 1;
+        r->connection->read->ready = 1;
+        return;
+    }
+#endif
+
+    if (cs->pipeline
+        && (cs->pipeline->pos < cs->pipeline->last || cs->pipeline->have_byte))
+    {
+        r->connection->read->ready = 1;
+    }
+}
+
+
+static ngx_http_cleanup_t *
+ngx_http_lua_find_canceled_socket(ngx_http_request_t *r)
+{
+    ngx_http_cleanup_t  *cln;
+
+    for (cln = r->cleanup; cln; cln = cln->next) {
+        if (cln->handler == ngx_http_lua_canceled_socket_cleanup) {
+            return cln;
+        }
+    }
+
+    return NULL;
+}
+
+
+void
+ngx_http_lua_stop_canceled_socket(ngx_http_request_t *r)
+{
+    ngx_http_cleanup_t  *cln;
+
+    cln = ngx_http_lua_find_canceled_socket(r);
+    if (cln) {
+        ngx_http_lua_canceled_socket_cleanup(cln->data);
+        cln->handler = NULL;
+    }
+}
+
+
+static void
+ngx_http_lua_retry_canceled_socket(ngx_event_t *ev)
+{
+    ngx_http_request_t  *r = ev->data;
+
+    if (r->read_event_handler == ngx_http_lua_rd_check_broken_connection) {
+        ngx_post_event(r->connection->read, &ngx_posted_events);
+    }
+}
+
+
+void
+ngx_http_lua_cancel_req_socket(ngx_http_request_t *r, unsigned raw)
+{
+    ngx_event_t                     *rev;
+    ngx_http_cleanup_t              *cln;
+    ngx_http_lua_loc_conf_t         *llcf;
+    ngx_http_lua_canceled_socket_t  *cs;
+
+    /* Request cleanups survive internal redirects, which clear r->ctx. */
+    cln = ngx_http_cleanup_add(r, sizeof(ngx_http_lua_canceled_socket_t));
+    if (cln == NULL) {
+        r->connection->error = 1;
+        return;
+    }
+
+    cs = cln->data;
+    ngx_memzero(cs, sizeof(ngx_http_lua_canceled_socket_t));
+    cs->raw = raw;
+    cs->retry.data = r;
+    cs->retry.handler = ngx_http_lua_retry_canceled_socket;
+    cs->retry.log = r->connection->log;
+    cln->handler = ngx_http_lua_canceled_socket_cleanup;
+
+#if (nginx_version >= 1007011)
+    if (!raw && r->request_body->rest > 0) {
+        /* Prevent keepalive reuse if the request finishes before the drain. */
+        r->reading_body = 1;
+    }
+#endif
+
+    llcf = ngx_http_get_module_loc_conf(r, ngx_http_lua_module);
+    if (llcf->check_client_abort) {
+        rev = r->connection->read;
+        if (rev->ready) {
+            ngx_post_event(rev, &ngx_posted_events);
+
+        } else if (ngx_handle_read_event(rev, 0) != NGX_OK) {
+            r->connection->error = 1;
+        }
+    }
+}
+
+
+static ngx_http_lua_pipeline_t *
+ngx_http_lua_get_pipeline(ngx_connection_t *c)
+{
+    ngx_pool_cleanup_t       *cln;
+    ngx_http_lua_pipeline_t  *p;
+
+    p = ngx_http_lua_find_pipeline(c);
+    if (p == NULL) {
+        cln = ngx_pool_cleanup_add(c->pool, sizeof(ngx_http_lua_pipeline_t));
+        if (cln == NULL) {
+            return NULL;
+        }
+
+        p = cln->data;
+        ngx_memzero(p, sizeof(ngx_http_lua_pipeline_t));
+        cln->handler = ngx_http_lua_pipeline_cleanup;
+    }
+
+    if (c->recv != ngx_http_lua_pipeline_recv) {
+        p->recv = c->recv;
+    }
+
+    return p;
+}
+
+
+/* Keep monitor read-ahead separate from the HTTP parser's header buffers.
+ * The connection owns these bytes until a downstream reader consumes them. */
+static ngx_int_t
+ngx_http_lua_prepare_pipeline(ngx_http_request_t *r,
+    ngx_http_lua_canceled_socket_t *cs)
+{
+    u_char                    *data;
+    size_t                     size, len;
+    ngx_connection_t          *c;
+    ngx_http_core_srv_conf_t  *cscf;
+    ngx_http_lua_pipeline_t   *p;
+
+    c = r->connection;
+    p = ngx_http_lua_get_pipeline(c);
+    if (p == NULL) {
+        return NGX_ERROR;
+    }
+
+    cscf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
+    size = cscf->large_client_header_buffers.size;
+    len = r->header_in->last - r->header_in->pos;
+    cs->limit = size - ngx_min(size, len);
+
+    if (p->reading_byte || p->have_byte) {
+        /* The pending byte follows the buffered prefix. */
+        cs->limit = p->last;
+
+    } else if (p->data) {
+        /* Keep unread bytes ahead of any new transport input. */
+        len = p->last - p->pos;
+        if (len < cs->limit) {
+            data = ngx_alloc(cs->limit, c->log);
+            if (data == NULL) {
+                return NGX_ERROR;
+            }
+
+            ngx_memcpy(data, p->data + p->pos, len);
+            ngx_http_lua_pipeline_cleanup(p);
+            p->data = data;
+            p->last = len;
+
+        } else {
+            cs->limit = p->last;
+        }
+    }
+
+    cs->pipeline = p;
+    return NGX_OK;
+}
+
+
+/* Check the transport without consuming pipelined application bytes. */
+static ngx_uint_t
+ngx_http_lua_pipeline_hangup(ngx_connection_t *c)
+{
+#if (NGX_FREEBSD && defined TCP_INFO && !defined POLLRDHUP)
+    socklen_t        len;
+    struct tcp_info  ti;
+#endif
+#if (NGX_HTTP_LUA_HAVE_POLL || (NGX_WIN32 && NGX_HAVE_POLL))
+    int              n;
+    short            hangup;
+    struct pollfd    pfd;
+
+    pfd.fd = c->fd;
+    pfd.events = POLLIN;
+    hangup = POLLERR | POLLHUP | POLLNVAL;
+#ifdef POLLRDHUP
+    pfd.events |= POLLRDHUP;
+    hangup |= POLLRDHUP;
+#endif
+#if (NGX_WIN32)
+#if (NGX_LOAD_WSAPOLL)
+    n = ngx_have_wsapoll ? WSAPoll(&pfd, 1, 0) : 0;
+#else
+    n = WSAPoll(&pfd, 1, 0);
+#endif
+#else
+    n = poll(&pfd, 1, 0);
+#endif
+    if (n > 0 && (pfd.revents & hangup)) {
+        return 1;
+    }
+#endif
+
+#if (NGX_FREEBSD && defined TCP_INFO && !defined POLLRDHUP)
+    /* Older FreeBSD reports FIN as readable even with unread data. */
+    if (c->sockaddr->sa_family != AF_UNIX) {
+        len = sizeof(ti);
+        if (getsockopt(c->fd, IPPROTO_TCP, TCP_INFO, &ti, &len) == 0
+            && (ti.tcpi_state == TCPS_CLOSE_WAIT
+                || ti.tcpi_state == TCPS_CLOSED))
+        {
+            return 1;
+        }
+    }
+#endif
+
+    return 0;
+}
+
+
+static ngx_int_t
+ngx_http_lua_wait_pipeline(ngx_http_request_t *r,
+    ngx_http_lua_canceled_socket_t *cs)
+{
+    ssize_t                   n;
+    char                      byte;
+    ngx_err_t                 err;
+    ngx_connection_t         *c;
+#if (NGX_HTTP_SSL)
+    ngx_http_lua_pipeline_t  *p;
+#endif
+
+    c = r->connection;
+    if (c->read->pending_eof) {
+        return NGX_HTTP_CLIENT_CLOSED_REQUEST;
+    }
+
+#if (NGX_HTTP_SSL)
+    if (c->ssl) {
+        p = cs->pipeline;
+        if (c->recv != ngx_http_lua_pipeline_recv) {
+            p->recv = c->recv;
+        }
+
+        n = ngx_http_lua_pipeline_read_byte(c, p, r);
+        if (n == 0 || n == NGX_ERROR) {
+            if (p->pos == p->last) {
+                c->recv = p->recv;
+                ngx_http_lua_pipeline_cleanup(p);
+            }
+
+            return NGX_HTTP_CLIENT_CLOSED_REQUEST;
+        }
+
+        if (p->data || p->reading_byte || p->have_byte) {
+            c->recv = ngx_http_lua_pipeline_recv;
+        }
+
+        if (n == NGX_AGAIN) {
+            return ngx_handle_read_event(c->read, 0);
+        }
+
+    } else
+#endif
+    {
+        n = recv(c->fd, &byte, 1, MSG_PEEK);
+        if (n == 0) {
+            return NGX_HTTP_CLIENT_CLOSED_REQUEST;
+        }
+
+        if (n == -1) {
+            err = ngx_socket_errno;
+#ifdef NGX_EINTR
+            if (err == NGX_EINTR) {
+                ngx_post_event(c->read, &ngx_posted_events);
+                return NGX_OK;
+            }
+#endif
+            if (err != NGX_EAGAIN) {
+                return NGX_HTTP_CLIENT_CLOSED_REQUEST;
+            }
+
+            c->read->ready = 0;
+            return ngx_handle_read_event(c->read, 0);
+        }
+    }
+
+    /* Leave excess pipelined input on the socket. Edge-triggered backends
+     * report a hangup even when application bytes remain unread. */
+#if (NGX_HAVE_KQUEUE)
+    if (ngx_event_flags & NGX_USE_KQUEUE_EVENT) {
+        return NGX_OK;
+    }
+#endif
+#if (NGX_HAVE_EPOLLRDHUP && nginx_version >= 1011000)
+    if ((ngx_event_flags & NGX_USE_EPOLL_EVENT) && ngx_use_epoll_rdhup) {
+        return NGX_OK;
+    }
+#endif
+
+    /* A level-triggered backend would repeatedly report the same bytes. */
+    if (ngx_http_lua_pipeline_hangup(c)) {
+        return NGX_HTTP_CLIENT_CLOSED_REQUEST;
+    }
+
+    ngx_add_timer(&cs->retry, 100);
+    c->read->ready = 1;
+    return ngx_handle_read_event(c->read, 0);
+}
+
+
+static ngx_int_t
+ngx_http_lua_check_canceled_socket(ngx_http_request_t *r,
+    ngx_http_lua_canceled_socket_t *cs)
+{
+    u_char                    buf[NGX_HTTP_DISCARD_BUFFER_SIZE], *dst;
+    size_t                    size, budget;
+    ssize_t                   n;
+    ngx_int_t                 rc;
+    ngx_recv_pt               reader;
+    ngx_connection_t         *c;
+    ngx_http_lua_pipeline_t  *p;
+
+    c = r->connection;
+    budget = 16 * sizeof(buf);
+    while (!(c->error || c->read->error || c->read->eof)) {
+        dst = buf;
+        size = sizeof(buf);
+        p = NULL;
+        reader = c->recv;
+
+        if (!cs->raw && r->request_body->rest > 0) {
+            size = (size_t) ngx_min(r->request_body->rest, (off_t) size);
+
+        } else if (!cs->raw) {
+            if (cs->pipeline == NULL
+                && ngx_http_lua_prepare_pipeline(r, cs) != NGX_OK)
+            {
+                return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            }
+
+            p = cs->pipeline;
+            if (p->last == cs->limit) {
+                rc = ngx_http_lua_wait_pipeline(r, cs);
+                if (rc != NGX_HTTP_CLIENT_CLOSED_REQUEST) {
+                    return rc;
+                }
+
+                break;
+            }
+
+            if (p->data) {
+                reader = p->recv;
+                dst = p->data + p->last;
+                size = cs->limit - p->last;
+
+            } else {
+                size = ngx_min(size, cs->limit);
+            }
+        }
+
+        /* The connection reader owns TLS early data, handshake transitions,
+         * close_notify, and read/write event coordination. */
+        size = ngx_min(size, budget);
+
+        {
+            n = reader(c, dst, size);
+        }
+
+        if (n == NGX_AGAIN) {
+            return ngx_handle_read_event(c->read, 0);
+        }
+
+        if (n <= 0) {
+            break;
+        }
+
+        if (p) {
+            if (p->data == NULL) {
+                /* Allocate payload storage only if the client pipelines. */
+                p->data = ngx_alloc(cs->limit, c->log);
+                if (p->data == NULL) {
+                    return NGX_HTTP_INTERNAL_SERVER_ERROR;
+                }
+
+                ngx_memcpy(p->data, buf, n);
+                c->recv = ngx_http_lua_pipeline_recv;
+            }
+
+            p->last += n;
+
+        } else if (!cs->raw) {
+            r->request_body->rest -= n;
+            r->request_length += n;
+#if (nginx_version >= 1007011)
+            if (r->request_body->rest == 0) {
+                r->reading_body = 0;
+            }
+#endif
+        }
+
+        if (!c->read->ready) {
+            return ngx_handle_read_event(c->read, 0);
+        }
+
+        budget -= n;
+        if (budget == 0) {
+            /* Give other connections a turn if a raw sender stays ready. */
+            ngx_add_timer(&cs->retry, 0);
+            return NGX_OK;
+        }
+    }
+
+    c->read->eof = 1;
+    if ((ngx_event_flags & NGX_USE_LEVEL_EVENT) && c->read->active) {
+        if (ngx_del_event(c->read, NGX_READ_EVENT, 0) != NGX_OK) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+    }
+
+    ngx_log_error(NGX_LOG_INFO, c->log, 0,
+                  "client prematurely closed connection");
+    return NGX_HTTP_CLIENT_CLOSED_REQUEST;
+}
+
+
 void
 ngx_http_lua_rd_check_broken_connection(ngx_http_request_t *r)
 {
-    ngx_int_t                   rc;
-    ngx_event_t                *rev;
-    ngx_http_lua_ctx_t         *ctx;
+    ngx_int_t                        rc;
+    ngx_event_t                     *rev;
+    ngx_http_lua_ctx_t              *ctx;
+    ngx_http_cleanup_t              *cln;
+    ngx_http_lua_canceled_socket_t  *cs;
 
     if (r->done) {
         return;
     }
 
-    rc = ngx_http_lua_check_broken_connection(r, r->connection->read);
-
-    if (rc == NGX_OK) {
-        return;
-    }
-
-    /* rc == NGX_ERROR || rc > NGX_OK */
-
     ctx = ngx_http_get_module_ctx(r, ngx_http_lua_module);
-    if (ctx == NULL) {
+    cln = (r->request_body && r == r->main && ctx && ctx->downstream == NULL)
+          ? ngx_http_lua_find_canceled_socket(r) : NULL;
+    if (cln) {
+        cs = cln->data;
+        rc = ngx_http_lua_check_canceled_socket(r, cs);
+        if (rc == NGX_OK && cs->pipeline
+            && (cs->pipeline->pos < cs->pipeline->last
+                || cs->pipeline->have_byte))
+        {
+            /* The transport may be idle while a downstream reader has input. */
+            r->connection->read->ready = 1;
+        }
+
+    } else {
+        rc = ngx_http_lua_check_broken_connection(r, r->connection->read);
+    }
+
+    if (rc == NGX_OK || ctx == NULL) {
         return;
     }
 
-    if (ctx->on_abort_co_ctx == NULL) {
+    if (rc != NGX_HTTP_CLIENT_CLOSED_REQUEST || ctx->on_abort_co_ctx == NULL) {
         r->connection->error = 1;
         ngx_http_lua_request_cleanup(ctx, 0);
         ngx_http_lua_finalize_request(r, rc);

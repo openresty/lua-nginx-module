@@ -184,6 +184,7 @@ ngx_http_lua_ssl_client_hello_handler(ngx_ssl_conn_t *ssl_conn,
 {
     lua_State                       *L;
     ngx_int_t                        rc;
+    ngx_uint_t                       reusable;
     ngx_connection_t                *c, *fc;
     ngx_http_request_t              *r = NULL;
     ngx_pool_cleanup_t              *cln;
@@ -237,6 +238,21 @@ ngx_http_lua_ssl_client_hello_handler(ngx_ssl_conn_t *ssl_conn,
     ngx_reusable_connection(c, 0);
 #endif
 
+    /*
+     * A QUIC connection stays reusable during its handshake.  Once
+     * worker_connections run low, ngx_get_connection() for the fake
+     * connection below, or for a cosocket in the Lua code, would drain
+     * this very connection: close and free it under the handler.  Keep
+     * it off the reusable queue for as long as the handler runs, yields
+     * included, as ngx_quic_create_stream() does around its own
+     * ngx_get_connection() call.
+     */
+    reusable = c->reusable;
+
+    if (reusable) {
+        ngx_reusable_connection(c, 0);
+    }
+
     hc = c->data;
 
     fc = ngx_http_lua_create_fake_connection(NULL);
@@ -284,6 +300,7 @@ ngx_http_lua_ssl_client_hello_handler(ngx_ssl_conn_t *ssl_conn,
     cctx->exit_code = 1;  /* successful by default */
     cctx->connection = c;
     cctx->request = r;
+    cctx->reusable = reusable;
     cctx->entered_client_hello_handler = 1;
     cctx->done = 0;
 
@@ -327,6 +344,11 @@ ngx_http_lua_ssl_client_hello_handler(ngx_ssl_conn_t *ssl_conn,
                        "client hello cb exit code: %d", rc, cctx->exit_code);
 
         c->log->action = "SSL handshaking";
+
+        if (reusable) {
+            ngx_reusable_connection(c, 1);
+        }
+
         return cctx->exit_code;
     }
 
@@ -352,6 +374,8 @@ ngx_http_lua_ssl_client_hello_handler(ngx_ssl_conn_t *ssl_conn,
 
     *cctx->cleanup = ngx_http_lua_ssl_client_hello_aborted;
 
+    /* ngx_http_lua_ssl_client_hello_done() makes it reusable again */
+
     return -1;
 
 failed:
@@ -362,6 +386,10 @@ failed:
 
     if (fc) {
         ngx_http_lua_close_fake_connection(fc);
+    }
+
+    if (reusable) {
+        ngx_reusable_connection(c, 1);
     }
 
     return 0;
@@ -389,6 +417,10 @@ ngx_http_lua_ssl_client_hello_done(void *data)
     }
 
     c = cctx->connection;
+
+    if (cctx->reusable) {
+        ngx_reusable_connection(c, 1);
+    }
 
     c->log->action = "SSL handshaking";
 
@@ -837,5 +869,148 @@ ngx_http_lua_ffi_ssl_set_protocols(ngx_http_request_t *r,
 
     return NGX_OK;
 }
+
+
+int
+ngx_http_lua_ffi_ssl_set_ciphers(ngx_http_request_t *r,
+    const char *ciphers, int prefer_server_ciphers, char **err)
+{
+#if defined(SSL_ERROR_WANT_CLIENT_HELLO_CB)
+    int              marked;
+    ngx_int_t        rc;
+    ngx_ssl_conn_t  *ssl_conn, *scratch;
+
+    *err = "OK";
+    if (ciphers == NULL) {
+        *err = "bad ciphers";
+        return NGX_ERROR;
+    }
+
+    if (r->connection == NULL || r->connection->ssl == NULL) {
+        *err = "bad request";
+        return NGX_ERROR;
+    }
+
+    ssl_conn = r->connection->ssl->connection;
+    if (ssl_conn == NULL) {
+        *err = "bad ssl conn";
+        return NGX_ERROR;
+    }
+
+    rc = NGX_ERROR;
+    marked = ERR_set_mark();
+
+    /* Validate first: failed parsing can change SSL state and queue errors. */
+    scratch = SSL_new(SSL_get_SSL_CTX(ssl_conn));
+    if (scratch == NULL) {
+        *err = "SSL_new() failed";
+        goto done;
+    }
+
+    if (SSL_set_cipher_list(scratch, ciphers) == 0
+        || SSL_set_cipher_list(ssl_conn, ciphers) == 0)
+    {
+        *err = "failed to set ciphers";
+        goto done;
+    }
+
+    if (prefer_server_ciphers) {
+        SSL_set_options(ssl_conn, SSL_OP_CIPHER_SERVER_PREFERENCE);
+
+    } else {
+        SSL_clear_options(ssl_conn, SSL_OP_CIPHER_SERVER_PREFERENCE);
+    }
+
+    rc = NGX_OK;
+
+done:
+
+    SSL_free(scratch);
+
+    if (marked) {
+        ERR_pop_to_mark();
+
+    } else {
+        ERR_clear_error();
+    }
+
+    return rc;
+#else
+    *err = "OpenSSL too old to support this function";
+    return NGX_ERROR;
+#endif
+}
+
+
+int
+ngx_http_lua_ffi_ssl_set_ciphersuites(ngx_http_request_t *r,
+    const char *ciphersuites, int prefer_server_ciphers, char **err)
+{
+#if defined(SSL_ERROR_WANT_CLIENT_HELLO_CB) && defined(TLS1_3_VERSION)
+    int              marked;
+    ngx_int_t        rc;
+    ngx_ssl_conn_t  *ssl_conn, *scratch;
+
+    *err = "OK";
+    if (ciphersuites == NULL) {
+        *err = "bad ciphersuites";
+        return NGX_ERROR;
+    }
+
+    if (r->connection == NULL || r->connection->ssl == NULL) {
+        *err = "bad request";
+        return NGX_ERROR;
+    }
+
+    ssl_conn = r->connection->ssl->connection;
+    if (ssl_conn == NULL) {
+        *err = "bad ssl conn";
+        return NGX_ERROR;
+    }
+
+    rc = NGX_ERROR;
+    marked = ERR_set_mark();
+
+    /* Validate first: failed parsing can change SSL state and queue errors. */
+    scratch = SSL_new(SSL_get_SSL_CTX(ssl_conn));
+    if (scratch == NULL) {
+        *err = "SSL_new() failed";
+        goto done;
+    }
+
+    if (SSL_set_ciphersuites(scratch, ciphersuites) == 0
+        || SSL_set_ciphersuites(ssl_conn, ciphersuites) == 0)
+    {
+        *err = "failed to set ciphersuites";
+        goto done;
+    }
+
+    if (prefer_server_ciphers) {
+        SSL_set_options(ssl_conn, SSL_OP_CIPHER_SERVER_PREFERENCE);
+
+    } else {
+        SSL_clear_options(ssl_conn, SSL_OP_CIPHER_SERVER_PREFERENCE);
+    }
+
+    rc = NGX_OK;
+
+done:
+
+    SSL_free(scratch);
+
+    if (marked) {
+        ERR_pop_to_mark();
+
+    } else {
+        ERR_clear_error();
+    }
+
+    return rc;
+#else
+    *err = "OpenSSL too old to support this function";
+    return NGX_ERROR;
+#endif
+}
+
 
 #endif /* NGX_HTTP_SSL */
