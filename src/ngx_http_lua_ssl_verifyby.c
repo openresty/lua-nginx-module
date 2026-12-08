@@ -23,6 +23,7 @@
 
 static void ngx_http_lua_ssl_verify_done(void *data);
 static void ngx_http_lua_ssl_verify_aborted(void *data);
+static void ngx_http_lua_ssl_verify_cleanup_verify_ctx(void *data);
 static u_char *ngx_http_lua_log_ssl_verify_error(ngx_log_t *log,
     u_char *buf, size_t len);
 static ngx_int_t ngx_http_lua_ssl_verify_by_chunk(lua_State *L,
@@ -192,6 +193,8 @@ ngx_http_lua_ssl_verify_handler(X509_STORE_CTX *x509_store, void *arg)
     ngx_http_core_loc_conf_t        *clcf;
     ngx_http_lua_ssl_ctx_t          *cctx;
     ngx_ssl_conn_t                  *ssl_conn;
+    ngx_http_lua_ssl_verify_ctx_t   *verify_ctx;
+    X509                            *cert;
 
     ssl_conn = X509_STORE_CTX_get_ex_data(x509_store,
                                           SSL_get_ex_data_X509_STORE_CTX_idx());
@@ -215,6 +218,11 @@ ngx_http_lua_ssl_verify_handler(X509_STORE_CTX *x509_store, void *arg)
                            cctx->exit_code);
 
             dd("lua ssl verify done, finally");
+
+            if (cctx->verify_ctx) {
+                X509_STORE_CTX_set_error(x509_store, cctx->verify_ctx->result);
+            }
+
             return cctx->exit_code;
         }
 
@@ -262,20 +270,43 @@ ngx_http_lua_ssl_verify_handler(X509_STORE_CTX *x509_store, void *arg)
 #endif
 
     if (cctx == NULL) {
-        cctx = ngx_pcalloc(c->pool, sizeof(ngx_http_lua_ssl_ctx_t));
+        cctx = ngx_pcalloc(c->pool,
+                           sizeof(ngx_http_lua_ssl_ctx_t)
+                           + sizeof(ngx_http_lua_ssl_verify_ctx_t));
         if (cctx == NULL) {
             goto failed;  /* error */
         }
 
         cctx->ctx_ref = LUA_NOREF;
+        cctx->verify_ctx = (ngx_http_lua_ssl_verify_ctx_t *)(cctx + 1);
+    }
+
+    if (cctx->verify_ctx == NULL) {
+        cctx->verify_ctx = ngx_pcalloc(c->pool,
+                                       sizeof(ngx_http_lua_ssl_verify_ctx_t));
+        if (cctx->verify_ctx == NULL) {
+            goto failed;  /* error */
+        }
     }
 
     cctx->exit_code = 1;  /* successful by default */
     cctx->connection = c;
     cctx->request = r;
-    cctx->x509_store = x509_store;
     cctx->entered_ssl_verify_handler = 1;
     cctx->done = 0;
+
+    verify_ctx = cctx->verify_ctx;
+
+    cln = ngx_pool_cleanup_add(c->pool, 0);
+    cert = X509_STORE_CTX_get0_cert(x509_store);
+    if (cln == NULL || cert == NULL || !X509_up_ref(cert)) {
+        goto failed;
+    }
+
+    cln->handler = ngx_http_lua_ssl_verify_cleanup_verify_ctx;
+    cln->data = verify_ctx;
+
+    verify_ctx->cert = cert;
 
     dd("setting cctx");
 
@@ -292,7 +323,7 @@ ngx_http_lua_ssl_verify_handler(X509_STORE_CTX *x509_store, void *arg)
                        "ssl_verify_by_lua: openssl default verify");
 
         rc = X509_verify_cert(x509_store);
-        if (rc == 0) {
+        if (rc <= 0) {
             goto failed;
         }
     }
@@ -317,6 +348,15 @@ ngx_http_lua_ssl_verify_handler(X509_STORE_CTX *x509_store, void *arg)
                         cctx->exit_code);
 
         c->log->action = "SSL handshaking";
+
+        /*
+         * openssl's doc of SSL_CTX_set_cert_verify_callback:
+         * In any case a viable verification result value must
+         * be reflected in the error member of x509_store_ctx,
+         * which can be done using X509_STORE_CTX_set_error.
+         */
+        X509_STORE_CTX_set_error(x509_store, verify_ctx->result);
+
         return cctx->exit_code;
     }
 
@@ -345,6 +385,10 @@ ngx_http_lua_ssl_verify_handler(X509_STORE_CTX *x509_store, void *arg)
     return SSL_set_retry_verify(ssl_conn);
 
 failed:
+
+    if (cctx && cctx->verify_ctx) {
+        ngx_http_lua_ssl_verify_cleanup_verify_ctx(cctx->verify_ctx);
+    }
 
     if (r && r->pool) {
         ngx_http_lua_free_fake_request(r);
@@ -413,6 +457,20 @@ ngx_http_lua_ssl_verify_aborted(void *data)
     cctx->request->connection->ssl = NULL;
 
     ngx_http_lua_finalize_fake_request(cctx->request, NGX_ERROR);
+}
+
+
+static void
+ngx_http_lua_ssl_verify_cleanup_verify_ctx(void *data)
+{
+    ngx_http_lua_ssl_verify_ctx_t  *verify_ctx = data;
+
+    if (verify_ctx == NULL) {
+        return;
+    }
+
+    X509_free(verify_ctx->cert);
+    verify_ctx->cert = NULL;
 }
 
 
@@ -546,12 +604,6 @@ ngx_http_lua_ssl_verify_by_chunk(lua_State *L, ngx_http_request_t *r)
 }
 
 
-/*
- * openssl's doc of SSL_CTX_set_cert_verify_callback:
- * In any case a viable verification result value must
- * be reflected in the error member of x509_store_ctx,
- * which can be done using X509_STORE_CTX_set_error.
- */
 int
 ngx_http_lua_ffi_ssl_set_verify_result(ngx_http_request_t *r,
     int verify_result, char **err)
@@ -565,9 +617,8 @@ ngx_http_lua_ffi_ssl_set_verify_result(ngx_http_request_t *r,
         OPENSSL_VERSION_NUMBER >= 0x40100000L
     ngx_ssl_conn_t                  *ssl_conn;
     ngx_http_lua_ssl_ctx_t          *cctx;
-    X509_STORE_CTX                  *x509_store;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -579,14 +630,12 @@ ngx_http_lua_ffi_ssl_set_verify_result(ngx_http_request_t *r,
     }
 
     cctx = ngx_http_lua_ssl_get_ctx(ssl_conn);
-    if (cctx == NULL) {
+    if (cctx == NULL || cctx->verify_ctx == NULL) {
         *err = "bad lua context";
         return NGX_ERROR;
     }
 
-    x509_store = cctx->x509_store;
-
-    X509_STORE_CTX_set_error(x509_store, verify_result);
+    cctx->verify_ctx->result = verify_result;
 
     return NGX_OK;
 
@@ -612,9 +661,8 @@ ngx_http_lua_ffi_ssl_get_verify_result(ngx_http_request_t *r, char **err)
         OPENSSL_VERSION_NUMBER >= 0x40100000L
     ngx_ssl_conn_t                  *ssl_conn;
     ngx_http_lua_ssl_ctx_t          *cctx;
-    X509_STORE_CTX                  *x509_store;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -626,14 +674,12 @@ ngx_http_lua_ffi_ssl_get_verify_result(ngx_http_request_t *r, char **err)
     }
 
     cctx = ngx_http_lua_ssl_get_ctx(ssl_conn);
-    if (cctx == NULL) {
+    if (cctx == NULL || cctx->verify_ctx == NULL) {
         *err = "bad lua context";
         return NGX_ERROR;
     }
 
-    x509_store = cctx->x509_store;
-
-    return X509_STORE_CTX_get_error(x509_store);
+    return cctx->verify_ctx->result;
 
 #else
     *err = "OpenSSL too old to support this function";
@@ -666,10 +712,9 @@ ngx_http_lua_ffi_ssl_get_verify_cert(ngx_http_request_t *r, char **err)
         OPENSSL_VERSION_NUMBER >= 0x40100000L
     ngx_ssl_conn_t                  *ssl_conn;
     ngx_http_lua_ssl_ctx_t          *cctx;
-    X509_STORE_CTX                  *x509_store;
     X509                            *x509;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NULL;
     }
@@ -681,14 +726,16 @@ ngx_http_lua_ffi_ssl_get_verify_cert(ngx_http_request_t *r, char **err)
     }
 
     cctx = ngx_http_lua_ssl_get_ctx(ssl_conn);
-    if (cctx == NULL) {
+    if (cctx == NULL || cctx->verify_ctx == NULL) {
         *err = "bad lua context";
         return NULL;
     }
 
-    x509_store = cctx->x509_store;
-
-    x509 = X509_STORE_CTX_get0_cert(x509_store);
+    x509 = cctx->verify_ctx->cert;
+    if (x509 == NULL) {
+        *err = "no verify cert";
+        return NULL;
+    }
 
     if (!X509_up_ref(x509)) {
         *err = "get verify cert failed";

@@ -13,6 +13,11 @@
 
 #if (NGX_HTTP_SSL)
 
+typedef struct {
+    int            result;
+    X509          *cert;
+} ngx_http_lua_ssl_verify_ctx_t;
+
 
 typedef struct {
     ngx_connection_t        *connection; /* original true connection */
@@ -24,8 +29,8 @@ typedef struct {
 
     ngx_str_t                session_id;
 
-    X509_STORE_CTX          *x509_store;
 #if HAVE_LUA_PROXY_SSL
+    X509_STORE_CTX          *x509_store;
     ngx_pool_t              *pool;
 #endif
 
@@ -53,6 +58,8 @@ typedef struct {
     unsigned                 entered_proxy_ssl_cert_handler:1;
     unsigned                 entered_proxy_ssl_verify_handler:1;
 #endif
+
+    ngx_http_lua_ssl_verify_ctx_t  *verify_ctx;
 } ngx_http_lua_ssl_ctx_t;
 
 
