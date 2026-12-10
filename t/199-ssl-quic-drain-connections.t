@@ -3,20 +3,15 @@
 # Regression test: an ssl_client_hello_by_lua* or ssl_certificate_by_lua*
 # handler must not have the QUIC connection it runs on drained under it.
 #
-# ngx_quic_new_connection() puts a new QUIC connection on the reusable
-# queue before its handshake.  Once free connections drop to
-# worker_connections / 16, the ngx_get_connection() that the handler makes
-# for its fake connection runs ngx_drain_connections(), which closes the
-# oldest reusable connection.  When the handshaking connection is the only
-# reusable one, it is closed and freed right there, and its slot comes back
-# zeroed as the fake connection: the handler then dereferences a NULL
-# c->ssl and the worker segfaults.  TCP is not affected, since nginx takes
-# a connection off the reusable queue before its TLS handshake.
+# Older nginx versions add new QUIC connections to the reusable queue
+# before the TLS handshake.  Under connection pressure, the Lua SSL
+# handlers must protect their connection from draining while they run
+# or yield.  nginx 1.30.9 and 1.31.11 defer queuing until after the
+# handshake.
 #
 # Each test fills the worker with plain HTTP connections parked in
 # "reading client request line", which are not reusable, and then makes
-# one HTTP/3 request, so that the handshaking QUIC connection is the only
-# reusable connection when the handler runs.
+# one HTTP/3 request while the worker is short of connection slots.
 
 BEGIN {
     my $nginx = $ENV{TEST_NGINX_BINARY} || 'nginx';
@@ -33,6 +28,13 @@ BEGIN {
 }
 
 use Test::Nginx::Socket::Lua $SkipReason ? (skip_all => $SkipReason) : ();
+use Test::Nginx::Util qw(get_nginx_version);
+
+my $version = get_nginx_version();
+
+# get_nginx_version() represents 1.30.9 as 1.030009.
+our $quic_handshake_reusable = $version >= 1.031011
+    || ($version >= 1.030009 && $version < 1.031000) ? 0 : 1;
 
 # ngx_get_connection() starts draining at 1024 / 16 = 64 free connections
 worker_connections(1024);
@@ -162,8 +164,7 @@ __DATA__
 GET /t
 --- response_body
 h3 ok
---- error_log
-ssl client hello: connection reusable: 1
+--- error_log eval: "ssl client hello: connection reusable: $::quic_handshake_reusable"
 --- no_error_log
 [alert]
 [crit]
@@ -193,8 +194,7 @@ ssl client hello: connection reusable: 1
 GET /t
 --- response_body
 h3 ok
---- error_log
-ssl cert: connection reusable: 1
+--- error_log eval: "ssl cert: connection reusable: $::quic_handshake_reusable"
 --- no_error_log
 [alert]
 [crit]
@@ -203,7 +203,7 @@ ssl cert: connection reusable: 1
 
 
 
-=== TEST 3: both handlers: the client hello one hands the connection back reusable
+=== TEST 3: client hello and certificate handlers on the same QUIC connection
 --- http_config
     server {
         listen 127.0.0.1:$TEST_NGINX_RAND_PORT_1 quic;
@@ -228,8 +228,7 @@ ssl cert: connection reusable: 1
 GET /t
 --- response_body
 h3 ok
---- error_log
-ssl cert: connection reusable: 1
+--- error_log eval: "ssl cert: connection reusable: $::quic_handshake_reusable"
 --- no_error_log
 [alert]
 [crit]
@@ -260,8 +259,7 @@ ssl cert: connection reusable: 1
 GET /t
 --- response_body
 h3 ok
---- error_log
-ssl client hello: connection reusable: 1
+--- error_log eval: "ssl client hello: connection reusable: $::quic_handshake_reusable"
 --- no_error_log
 [alert]
 [crit]
@@ -304,8 +302,7 @@ ssl client hello: connection reusable: 1
 GET /t
 --- response_body
 h3 ok
---- error_log
-ssl client hello: connection reusable: 1
+--- error_log eval: "ssl client hello: connection reusable: $::quic_handshake_reusable"
 --- no_error_log
 [alert]
 [crit]

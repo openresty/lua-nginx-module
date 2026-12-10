@@ -16,28 +16,28 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: "nginx 1.31.9 + OpenSSL"
-            NGINX_VERSION: "1.31.9"
+          - name: "nginx 1.31.11 + OpenSSL"
+            NGINX_VERSION: "1.31.11"
             TEST_NGINX_TIMEOUT: "5"
 
-          - name: "nginx 1.31.9 + OpenSSL + HTTP/2"
-            NGINX_VERSION: "1.31.9"
+          - name: "nginx 1.31.11 + OpenSSL + HTTP/2"
+            NGINX_VERSION: "1.31.11"
             TEST_NGINX_TIMEOUT: "5"
             TEST_NGINX_USE_HTTP2: "1"
 
-          - name: "nginx 1.31.9 + OpenSSL + HTTP/3"
-            NGINX_VERSION: "1.31.9"
+          - name: "nginx 1.31.11 + OpenSSL + HTTP/3"
+            NGINX_VERSION: "1.31.11"
             TEST_NGINX_USE_HTTP3: "1"
             TEST_NGINX_QUIC_IDLE_TIMEOUT: "3"
 
-          - name: "nginx 1.31.9 + BoringSSL + HTTP/3"
-            NGINX_VERSION: "1.31.9"
+          - name: "nginx 1.31.11 + BoringSSL + HTTP/3"
+            NGINX_VERSION: "1.31.11"
             BORINGSSL: "1"
             TEST_NGINX_USE_HTTP3: "1"
             TEST_NGINX_QUIC_IDLE_TIMEOUT: "3"
 
-          - name: "nginx 1.31.9 + OpenSSL + ASan"
-            NGINX_VERSION: "1.31.9"
+          - name: "nginx 1.31.11 + OpenSSL + ASan"
+            NGINX_VERSION: "1.31.11"
             # ASan slows every request down, so allow more time than the
             # other jobs before a test is called timed out.
             TEST_NGINX_TIMEOUT: "10"
