@@ -573,19 +573,16 @@ ngx_http_lua_ffi_ssl_set_serialized_session(ngx_http_request_t *r,
     u_char                          *p;
     u_char                           buf[NGX_SSL_MAX_SESSION_SIZE];
     ngx_ssl_conn_t                  *ssl_conn;
-    ngx_connection_t                *c;
     ngx_ssl_session_t               *session = NULL;
     ngx_ssl_session_t               *old_session;
     ngx_http_lua_ssl_ctx_t          *cctx;
 
-    c = r->connection;
-
-    if (c == NULL || c->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
 
-    ssl_conn = c->ssl->connection;
+    ssl_conn = r->connection->ssl->connection;
     if (ssl_conn == NULL) {
         *err = "bad ssl conn";
         return NGX_ERROR;
@@ -605,7 +602,7 @@ ngx_http_lua_ffi_ssl_set_serialized_session(ngx_http_request_t *r,
         return NGX_ERROR;
     }
 
-    cctx = ngx_http_lua_ssl_get_ctx(c->ssl->connection);
+    cctx = ngx_http_lua_ssl_get_ctx(ssl_conn);
     if (cctx == NULL) {
         ngx_ssl_free_session(session);
         *err = "bad lua context";
