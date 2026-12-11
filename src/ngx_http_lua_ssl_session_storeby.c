@@ -573,7 +573,6 @@ ngx_http_lua_ffi_ssl_get_session_id_size(ngx_http_request_t *r,
     char **err)
 {
     ngx_ssl_conn_t                  *ssl_conn;
-    ngx_connection_t                *c;
     ngx_http_lua_ssl_ctx_t          *cctx;
 
     if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
