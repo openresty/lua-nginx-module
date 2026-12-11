@@ -42,11 +42,12 @@ ngx_http_lua_ffi_ssl_export_keying_material(ngx_http_request_t *r,
     ngx_ssl_conn_t     *ssl_conn;
     int                 rc;
 
-    c = r->connection;
-    if (c == NULL || c->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
+
+    c = r->connection;
 
     ssl_conn = c->ssl->connection;
     if (ssl_conn == NULL) {
@@ -90,11 +91,12 @@ ngx_http_lua_ffi_ssl_export_keying_material_early(ngx_http_request_t *r,
     ngx_ssl_conn_t      *ssl_conn;
     ngx_connection_t    *c;
 
-    c = r->connection;
-    if (c == NULL || c->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
+
+    c = r->connection;
 
     ssl_conn = c->ssl->connection;
     if (ssl_conn == NULL) {

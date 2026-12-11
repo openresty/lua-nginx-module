@@ -602,7 +602,7 @@ ngx_http_lua_ffi_ssl_get_client_hello_server_name(ngx_http_request_t *r,
     size_t                   remaining, len;
 #endif
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -688,7 +688,7 @@ ngx_http_lua_ffi_ssl_get_client_hello_ext(ngx_http_request_t *r,
 #else
     ngx_ssl_conn_t          *ssl_conn;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -725,7 +725,7 @@ ngx_http_lua_ffi_ssl_get_client_hello_ext_present(ngx_http_request_t *r,
     /* OPENSSL will allocate memory for us and make the ext_out point to it */
 
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -772,7 +772,7 @@ int ngx_http_lua_ffi_ssl_get_client_hello_ciphers(ngx_http_request_t *r,
     ngx_ssl_conn_t          *ssl_conn;
     const unsigned char     *ciphers_raw;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -817,7 +817,7 @@ ngx_http_lua_ffi_ssl_set_protocols(ngx_http_request_t *r,
 
     ngx_ssl_conn_t    *ssl_conn;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -886,7 +886,7 @@ ngx_http_lua_ffi_ssl_set_ciphers(ngx_http_request_t *r,
         return NGX_ERROR;
     }
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -957,7 +957,7 @@ ngx_http_lua_ffi_ssl_set_ciphersuites(ngx_http_request_t *r,
         return NGX_ERROR;
     }
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }

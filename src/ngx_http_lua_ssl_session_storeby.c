@@ -439,18 +439,15 @@ ngx_http_lua_ffi_ssl_get_serialized_session(ngx_http_request_t *r,
     u_char *buf, char **err)
 {
     ngx_ssl_conn_t                  *ssl_conn;
-    ngx_connection_t                *c;
     ngx_ssl_session_t               *session;
     ngx_http_lua_ssl_ctx_t          *cctx;
 
-    c = r->connection;
-
-    if (c == NULL || c->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
 
-    ssl_conn = c->ssl->connection;
+    ssl_conn = r->connection->ssl->connection;
     if (ssl_conn == NULL) {
         *err = "bad ssl conn";
         return NGX_ERROR;
@@ -458,7 +455,7 @@ ngx_http_lua_ffi_ssl_get_serialized_session(ngx_http_request_t *r,
 
     dd("get cctx session");
 
-    cctx = ngx_http_lua_ssl_get_ctx(c->ssl->connection);
+    cctx = ngx_http_lua_ssl_get_ctx(ssl_conn);
     if (cctx == NULL) {
         *err = "bad lua context";
         return NGX_ERROR;
@@ -486,25 +483,22 @@ ngx_http_lua_ffi_ssl_get_serialized_session_size(ngx_http_request_t *r,
 {
     int                              len;
     ngx_ssl_conn_t                  *ssl_conn;
-    ngx_connection_t                *c;
     ngx_ssl_session_t               *session;
     ngx_http_lua_ssl_ctx_t          *cctx;
 
-    c = r->connection;
-
-    if (c == NULL || c->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
 
-    ssl_conn = c->ssl->connection;
+    ssl_conn = r->connection->ssl->connection;
     if (ssl_conn == NULL) {
         *err = "bad ssl conn";
         return NGX_ERROR;
     }
 
     dd("get cctx session size");
-    cctx = ngx_http_lua_ssl_get_ctx(c->ssl->connection);
+    cctx = ngx_http_lua_ssl_get_ctx(ssl_conn);
     if (cctx == NULL) {
         *err = "bad lua context";
         return NGX_ERROR;
@@ -535,24 +529,21 @@ ngx_http_lua_ffi_ssl_get_session_id(ngx_http_request_t *r,
     int                              id_len;
     u_char                          *id;
     ngx_ssl_conn_t                  *ssl_conn;
-    ngx_connection_t                *c;
     ngx_http_lua_ssl_ctx_t          *cctx;
 
-    c = r->connection;
-
-    if (c == NULL || c->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
 
-    ssl_conn = c->ssl->connection;
+    ssl_conn = r->connection->ssl->connection;
     if (ssl_conn == NULL) {
         *err = "bad ssl conn";
         return NGX_ERROR;
     }
 
     dd("get cctx session");
-    cctx = ngx_http_lua_ssl_get_ctx(c->ssl->connection);
+    cctx = ngx_http_lua_ssl_get_ctx(ssl_conn);
     if (cctx == NULL) {
         *err = "bad lua context";
         return NGX_ERROR;
@@ -582,24 +573,21 @@ ngx_http_lua_ffi_ssl_get_session_id_size(ngx_http_request_t *r,
     char **err)
 {
     ngx_ssl_conn_t                  *ssl_conn;
-    ngx_connection_t                *c;
     ngx_http_lua_ssl_ctx_t          *cctx;
 
-    c = r->connection;
-
-    if (c == NULL || c->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
 
-    ssl_conn = c->ssl->connection;
+    ssl_conn = r->connection->ssl->connection;
     if (ssl_conn == NULL) {
         *err = "bad ssl conn";
         return NGX_ERROR;
     }
 
     dd("get cctx session");
-    cctx = ngx_http_lua_ssl_get_ctx(c->ssl->connection);
+    cctx = ngx_http_lua_ssl_get_ctx(ssl_conn);
     if (cctx == NULL) {
         *err = "bad lua context";
         return NGX_ERROR;

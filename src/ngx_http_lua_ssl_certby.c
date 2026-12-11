@@ -604,7 +604,7 @@ ngx_http_lua_ffi_ssl_get_tls1_version(ngx_http_request_t *r, char **err)
 {
     ngx_ssl_conn_t    *ssl_conn;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -640,7 +640,7 @@ ngx_http_lua_ffi_ssl_clear_certs(ngx_http_request_t *r, char **err)
 
     ngx_ssl_conn_t    *ssl_conn;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -681,7 +681,7 @@ ngx_http_lua_ffi_ssl_set_der_certificate(ngx_http_request_t *r,
     X509              *x509 = NULL;
     ngx_ssl_conn_t    *ssl_conn;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -767,7 +767,7 @@ ngx_http_lua_ffi_ssl_set_der_private_key(ngx_http_request_t *r,
     EVP_PKEY          *pkey = NULL;
     ngx_ssl_conn_t    *ssl_conn;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -863,7 +863,7 @@ ngx_http_lua_ffi_ssl_compress_certs(ngx_http_request_t *r, int alg, char **err)
     STACK_OF(X509)    *chain;
     ngx_ssl_conn_t    *ssl_conn;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -976,7 +976,7 @@ ngx_http_lua_ffi_ssl_raw_server_addr(ngx_http_request_t *r, char **addr,
     struct sockaddr_in6  *sin6;
 #endif
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -1111,7 +1111,7 @@ ngx_http_lua_ffi_ssl_server_name(ngx_http_request_t *r, char **name,
 {
     ngx_ssl_conn_t          *ssl_conn;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -1149,7 +1149,7 @@ ngx_http_lua_ffi_ssl_server_port(ngx_http_request_t *r,
     ngx_ssl_conn_t          *ssl_conn;
     ngx_connection_t        *c;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -1189,7 +1189,7 @@ ngx_http_lua_ffi_ssl_raw_client_addr(ngx_http_request_t *r, char **addr,
     struct sockaddr_in6 *sin6;
 #endif
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -1626,7 +1626,7 @@ ngx_http_lua_ffi_set_cert(ngx_http_request_t *r,
     ngx_ssl_conn_t    *ssl_conn;
     STACK_OF(X509)    *chain = cdata;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -1692,7 +1692,7 @@ ngx_http_lua_ffi_set_priv_key(ngx_http_request_t *r,
     EVP_PKEY          *pkey = NULL;
     ngx_ssl_conn_t    *ssl_conn;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -1765,6 +1765,11 @@ ngx_http_lua_ffi_ssl_verify_client(ngx_http_request_t *r, void *client_certs,
     int                         i;
 #endif
 
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
+        *err = "bad request";
+        return NGX_ERROR;
+    }
+
     ctx = ngx_http_get_module_ctx(r, ngx_http_lua_module);
     if (ctx == NULL) {
         *err = "no request ctx found";
@@ -1773,11 +1778,6 @@ ngx_http_lua_ffi_ssl_verify_client(ngx_http_request_t *r, void *client_certs,
 
     if (!(ctx->context & NGX_HTTP_LUA_CONTEXT_SSL_CERT)) {
         *err = "API disabled in the current context";
-        return NGX_ERROR;
-    }
-
-    if (r->connection == NULL || r->connection->ssl == NULL) {
-        *err = "bad request";
         return NGX_ERROR;
     }
 
@@ -1916,7 +1916,7 @@ ngx_http_lua_ffi_get_req_ssl_ctx(ngx_http_request_t *r, const char **err)
 ngx_ssl_conn_t *
 ngx_http_lua_ffi_get_req_ssl_pointer(ngx_http_request_t *r, const char **err)
 {
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NULL;
     }
@@ -1936,7 +1936,7 @@ ngx_http_lua_ffi_ssl_client_random(ngx_http_request_t *r,
 {
     ngx_ssl_conn_t          *ssl_conn;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -1959,7 +1959,7 @@ ngx_http_lua_ffi_ssl_server_random(ngx_http_request_t *r,
 {
     ngx_ssl_conn_t          *ssl_conn;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -1983,7 +1983,7 @@ ngx_http_lua_ffi_ssl_session_master_key(ngx_http_request_t *r,
     ngx_ssl_conn_t          *ssl_conn;
     SSL_SESSION             *sess;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
