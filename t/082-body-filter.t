@@ -10,7 +10,7 @@ log_level('debug');
 
 repeat_each(2);
 
-plan tests => repeat_each() * (blocks() * 3 + 11);
+plan tests => repeat_each() * (blocks() * 3 + 12);
 
 #no_diff();
 no_long_string();
@@ -900,3 +900,29 @@ no_such_error1
 no_such_error2
 --- curl_error eval
 qr#curl: \(52\) Empty reply from server|curl: \(95\) HTTP\/3 stream 0 reset by server#
+
+
+
+=== TEST 29: set eof on the chunk of ngx.flush()
+--- config
+    location /t {
+        content_by_lua_block {
+            ngx.say("hello")
+            ngx.flush(true)
+            ngx.say("world")
+            ngx.flush(true)
+        }
+
+        body_filter_by_lua_block {
+            if ngx.arg[1] == "" and not ngx.arg[2] then
+                ngx.arg[2] = true
+            end
+        }
+    }
+--- request
+GET /t
+--- response_body
+hello
+--- no_error_log
+[error]
+[alert]

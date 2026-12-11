@@ -656,6 +656,8 @@ typedef struct ngx_http_lua_ctx_s {
     ngx_chain_t             *out;  /* buffered output chain for HTTP 1.0 */
     ngx_chain_t             *free_bufs;
     ngx_chain_t             *busy_bufs;
+    ngx_buf_t               *flush_buf;  /* shared by all the ngx.flush()
+                                            calls */
     ngx_chain_t             *free_recv_bufs;
 
     ngx_chain_t             *filter_in_bufs;  /* for the body filter */
