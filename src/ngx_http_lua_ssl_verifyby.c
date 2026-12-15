@@ -196,6 +196,10 @@ ngx_http_lua_ssl_verify_handler(X509_STORE_CTX *x509_store, void *arg)
     ngx_http_lua_ssl_verify_ctx_t   *verify_ctx;
     X509                            *cert;
 
+    if (x509_store == NULL) {
+        return 0;
+    }
+
     ssl_conn = X509_STORE_CTX_get_ex_data(x509_store,
                                           SSL_get_ex_data_X509_STORE_CTX_idx());
 
