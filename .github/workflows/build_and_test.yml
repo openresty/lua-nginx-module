@@ -125,7 +125,7 @@ jobs:
       - name: Clone dependency repositories
         run: |
           # Sibling repos — build scripts reference them via $root/../<name>
-          git clone --depth=1 https://github.com/openresty/openresty.git             ../openresty
+          git clone --depth=1 --branch feat/raw-header-block https://github.com/tzssangglass/openresty.git ../openresty
           git clone --depth=1 https://github.com/openresty/no-pool-nginx.git         ../no-pool-nginx
           git clone --depth=1 https://github.com/openresty/lua-upstream-nginx-module.git ../lua-upstream-nginx-module
           git clone --depth=1 https://github.com/openresty/echo-nginx-module.git         ../echo-nginx-module
@@ -148,7 +148,7 @@ jobs:
 
           # Local repos — used directly from the working directory
           git clone --depth=1 https://github.com/openresty/test-nginx.git
-          git clone --depth=1 https://github.com/openresty/openresty-devel-utils.git
+          git clone --depth=1 --branch feat/raw-header-block https://github.com/tzssangglass/openresty-devel-utils.git
           git clone --depth=1 https://github.com/openresty/mockeagain.git
           git clone --depth=1 https://github.com/openresty/lua-cjson.git lua-cjson
           git clone -b v2.1-agentzh --depth=1 https://github.com/openresty/luajit2.git luajit2
