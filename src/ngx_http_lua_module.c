@@ -702,6 +702,7 @@ static ngx_command_t ngx_http_lua_cmds[] = {
       0,
       (void *) ngx_http_lua_ssl_sess_fetch_handler_file },
 
+#if HAVE_LUA_SSL_VERIFY
     { ngx_string("ssl_verify_by_lua_block"),
       NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_BLOCK|NGX_CONF_NOARGS,
       ngx_http_lua_ssl_verify_by_lua_block,
@@ -722,6 +723,7 @@ static ngx_command_t ngx_http_lua_cmds[] = {
       NGX_HTTP_SRV_CONF_OFFSET,
       offsetof(ngx_http_lua_srv_conf_t, srv.skip_openssl_default_verify),
       NULL },
+#endif
 
 #if HAVE_LUA_PROXY_SSL
     /* same context as proxy_pass directive */
@@ -1363,8 +1365,10 @@ ngx_http_lua_create_srv_conf(ngx_conf_t *cf)
     lscf->srv.ssl_cert_src_ref = LUA_REFNIL;
     lscf->srv.ssl_sess_store_src_ref = LUA_REFNIL;
     lscf->srv.ssl_sess_fetch_src_ref = LUA_REFNIL;
+#if HAVE_LUA_SSL_VERIFY
     lscf->srv.ssl_verify_src_ref = LUA_REFNIL;
     lscf->srv.skip_openssl_default_verify = NGX_CONF_UNSET;
+#endif
 #endif
 
     lscf->srv.server_rewrite_src_ref = LUA_REFNIL;
@@ -1515,6 +1519,7 @@ ngx_http_lua_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
         }
     }
 
+#if HAVE_LUA_SSL_VERIFY
     if (conf->srv.ssl_verify_src.len == 0) {
         conf->srv.ssl_verify_src = prev->srv.ssl_verify_src;
         conf->srv.ssl_verify_src_ref = prev->srv.ssl_verify_src_ref;
@@ -1540,32 +1545,15 @@ ngx_http_lua_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
 
             return NGX_CONF_ERROR;
         }
-#ifdef LIBRESSL_VERSION_NUMBER
-        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                      "LibreSSL does not support by ssl_verify_by_lua*");
-        return NGX_CONF_ERROR;
-
-#else
-
-#if defined(SSL_ERROR_WANT_RETRY_VERIFY) &&                                  \
-        OPENSSL_VERSION_NUMBER >= 0x40100000L
 
         SSL_CTX_set_cert_verify_callback(sscf->ssl.ctx,
                                          ngx_http_lua_ssl_verify_handler,
                                          NULL);
-
-#else
-
-        ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                      "OpenSSL too old to support ssl_verify_by_lua*");
-        return NGX_CONF_ERROR;
-
-#endif
-#endif
     }
 
     ngx_conf_merge_value(conf->srv.skip_openssl_default_verify,
                          prev->srv.skip_openssl_default_verify, 0);
+#endif
 
 #endif  /* NGX_HTTP_SSL */
 

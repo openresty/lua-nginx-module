@@ -10,13 +10,15 @@
 
 #if (NGX_HTTP_SSL)
 
+#include "ngx_http_lua_ssl_verifyby.h"
+
+#if HAVE_LUA_SSL_VERIFY
 
 #include "ngx_http_lua_cache.h"
 #include "ngx_http_lua_initworkerby.h"
 #include "ngx_http_lua_util.h"
 #include "ngx_http_ssl_module.h"
 #include "ngx_http_lua_contentby.h"
-#include "ngx_http_lua_ssl_verifyby.h"
 #include "ngx_http_lua_directive.h"
 #include "ngx_http_lua_ssl.h"
 
@@ -97,17 +99,6 @@ char *
 ngx_http_lua_ssl_verify_by_lua(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf)
 {
-#if !defined(SSL_ERROR_WANT_RETRY_VERIFY) ||                                 \
-    OPENSSL_VERSION_NUMBER < 0x40100000L
-
-    ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                  "at least OpenSSL 4.1.0 required but found "
-                  OPENSSL_VERSION_TEXT);
-
-    return NGX_CONF_ERROR;
-
-#else
-
     size_t                       chunkname_len;
     u_char                      *chunkname;
     u_char                      *cache_key = NULL;
@@ -175,8 +166,6 @@ ngx_http_lua_ssl_verify_by_lua(ngx_conf_t *cf, ngx_command_t *cmd,
     lscf->srv.ssl_verify_src_key = cache_key;
 
     return NGX_CONF_OK;
-
-#endif
 }
 
 
@@ -612,13 +601,6 @@ int
 ngx_http_lua_ffi_ssl_set_verify_result(ngx_http_request_t *r,
     int verify_result, char **err)
 {
-#ifdef LIBRESSL_VERSION_NUMBER
-    *err = "LibreSSL does not support by ssl_verify_by_lua*";
-    return NGX_ERROR;
-#else
-
-#if defined(SSL_ERROR_WANT_RETRY_VERIFY) &&                                  \
-        OPENSSL_VERSION_NUMBER >= 0x40100000L
     ngx_ssl_conn_t                  *ssl_conn;
     ngx_http_lua_ssl_ctx_t          *cctx;
 
@@ -642,27 +624,12 @@ ngx_http_lua_ffi_ssl_set_verify_result(ngx_http_request_t *r,
     cctx->verify_ctx->result = verify_result;
 
     return NGX_OK;
-
-#else
-    *err = "OpenSSL too old to support this function";
-    return NGX_ERROR;
-
-#endif
-
-#endif  /* LIBRESSL_VERSION_NUMBER */
 }
 
 
 int
 ngx_http_lua_ffi_ssl_get_verify_result(ngx_http_request_t *r, char **err)
 {
-#ifdef LIBRESSL_VERSION_NUMBER
-    *err = "LibreSSL does not support by ssl_verify_by_lua*";
-    return NGX_ERROR;
-#else
-
-#if defined(SSL_ERROR_WANT_RETRY_VERIFY) &&                                  \
-        OPENSSL_VERSION_NUMBER >= 0x40100000L
     ngx_ssl_conn_t                  *ssl_conn;
     ngx_http_lua_ssl_ctx_t          *cctx;
 
@@ -684,14 +651,6 @@ ngx_http_lua_ffi_ssl_get_verify_result(ngx_http_request_t *r, char **err)
     }
 
     return cctx->verify_ctx->result;
-
-#else
-    *err = "OpenSSL too old to support this function";
-    return NGX_ERROR;
-
-#endif
-
-#endif  /* LIBRESSL_VERSION_NUMBER */
 }
 
 
@@ -707,13 +666,6 @@ ngx_http_lua_ffi_ssl_free_verify_cert(void *cdata)
 void *
 ngx_http_lua_ffi_ssl_get_verify_cert(ngx_http_request_t *r, char **err)
 {
-#ifdef LIBRESSL_VERSION_NUMBER
-    *err = "LibreSSL does not support by ssl_verify_by_lua*";
-    return NULL;
-#else
-
-#if defined(SSL_ERROR_WANT_RETRY_VERIFY) &&                                  \
-        OPENSSL_VERSION_NUMBER >= 0x40100000L
     ngx_ssl_conn_t                  *ssl_conn;
     ngx_http_lua_ssl_ctx_t          *cctx;
     X509                            *x509;
@@ -747,15 +699,8 @@ ngx_http_lua_ffi_ssl_get_verify_cert(ngx_http_request_t *r, char **err)
     }
 
     return x509;
-
-#else
-    *err = "OpenSSL too old to support this function";
-    return NULL;
-
-#endif
-
-#endif  /* LIBRESSL_VERSION_NUMBER */
 }
 
+#endif /* HAVE_LUA_SSL_VERIFY */
 
 #endif /* NGX_HTTP_SSL */

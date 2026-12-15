@@ -11,6 +11,7 @@
 
 #if (NGX_HTTP_SSL)
 
+#if HAVE_LUA_SSL_VERIFY
 
 ngx_int_t ngx_http_lua_ssl_verify_handler_inline(ngx_http_request_t *r,
     ngx_http_lua_srv_conf_t *lscf, lua_State *L);
@@ -26,6 +27,7 @@ char *ngx_http_lua_ssl_verify_by_lua(ngx_conf_t *cf, ngx_command_t *cmd,
 
 int ngx_http_lua_ssl_verify_handler(X509_STORE_CTX *x509_store, void *arg);
 
+#endif  /* HAVE_LUA_SSL_VERIFY */
 
 #endif  /* NGX_HTTP_SSL */
 
