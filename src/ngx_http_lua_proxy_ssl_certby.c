@@ -238,6 +238,10 @@ ngx_http_lua_proxy_ssl_cert_handler(ngx_ssl_conn_t *ssl_conn, void *data)
 #endif
 
     r = c->data;
+    llcf = ngx_http_get_module_loc_conf(r, ngx_http_lua_module);
+    if (llcf->proxy_ssl_cert_handler == NULL) {
+        return 1;
+    }
 
     if (cctx == NULL) {
         cctx = ngx_pcalloc(c->pool, sizeof(ngx_http_lua_ssl_ctx_t));
@@ -267,8 +271,6 @@ ngx_http_lua_proxy_ssl_cert_handler(ngx_ssl_conn_t *ssl_conn, void *data)
         ngx_ssl_error(NGX_LOG_ALERT, c->log, 0, "SSL_set_ex_data() failed");
         goto failed;
     }
-
-    llcf = ngx_http_get_module_loc_conf(r, ngx_http_lua_module);
 
     /* TODO honor lua_code_cache off */
     L = ngx_http_lua_get_lua_vm(r, NULL);
