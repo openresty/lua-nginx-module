@@ -288,6 +288,15 @@ ngx_http_lua_ssl_verify_handler(X509_STORE_CTX *x509_store, void *arg)
 
         cctx->ctx_ref = LUA_NOREF;
         cctx->verify_ctx = (ngx_http_lua_ssl_verify_ctx_t *)(cctx + 1);
+
+        dd("setting cctx");
+
+        if (SSL_set_ex_data(c->ssl->connection,
+                            ngx_http_lua_ssl_ctx_index, cctx) == 0)
+        {
+            ngx_ssl_error(NGX_LOG_ALERT, c->log, 0, "SSL_set_ex_data() failed");
+            goto failed;
+        }
     }
 
     if (cctx->verify_ctx == NULL) {
@@ -317,15 +326,6 @@ ngx_http_lua_ssl_verify_handler(X509_STORE_CTX *x509_store, void *arg)
     cln->data = verify_ctx;
 
     verify_ctx->cert = cert;
-
-    dd("setting cctx");
-
-    if (SSL_set_ex_data(c->ssl->connection, ngx_http_lua_ssl_ctx_index, cctx)
-        == 0)
-    {
-        ngx_ssl_error(NGX_LOG_ALERT, c->log, 0, "SSL_set_ex_data() failed");
-        goto failed;
-    }
 
     lscf = ngx_http_get_module_srv_conf(r, ngx_http_lua_module);
     if (lscf->srv.skip_openssl_default_verify == 0) {
