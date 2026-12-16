@@ -166,6 +166,9 @@ ngx_http_lua_req_body_post_read(ngx_http_request_t *r)
                    "lua req body post read, c:%ud", r->main->count);
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_lua_module);
+    if (ctx == NULL) {
+        return;
+    }
 
     if (ctx->waiting_more_body) {
         ctx->waiting_more_body = 0;

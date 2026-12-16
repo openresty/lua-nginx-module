@@ -53,6 +53,8 @@ ngx_http_lua_capture_header_filter(ngx_http_request_t *r)
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "lua capture header filter, uri \"%V\"", &r->uri);
 
+    ngx_http_lua_cleanup_abandoned_ctx(r);
+
     ctx = ngx_http_get_module_ctx(r, ngx_http_lua_module);
 
     dd("old ctx: %p", ctx);
@@ -117,6 +119,9 @@ ngx_http_lua_capture_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
     ngx_int_t                        eof;
     ngx_http_lua_ctx_t              *ctx;
     ngx_http_lua_ctx_t              *pr_ctx;
+    ngx_http_post_subrequest_t      *psr;
+
+    ngx_http_lua_post_subrequest_data_t      *psr_data;
 
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "lua capture body filter, uri \"%V\"", &r->uri);
@@ -149,6 +154,22 @@ ngx_http_lua_capture_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
     }
 
     pr_ctx = ngx_http_get_module_ctx(r->parent, ngx_http_lua_module);
+
+    psr = r->post_subrequest;
+    if (psr != NULL
+        && psr->handler == ngx_http_lua_post_subrequest
+        && psr->data != NULL)
+    {
+        psr_data = psr->data;
+
+        if (pr_ctx != psr_data->pr_ctx
+            || psr_data->pr_co_ctx->co_status == NGX_HTTP_LUA_CO_DEAD)
+        {
+            ngx_http_lua_discard_bufs(r->pool, in);
+            return NGX_OK;
+        }
+    }
+
     if (pr_ctx == NULL) {
         return NGX_ERROR;
     }

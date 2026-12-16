@@ -653,6 +653,14 @@ typedef struct ngx_http_lua_ctx_s {
     unsigned                 flushing_coros; /* number of coroutines waiting on
                                                 ngx.flush(true) */
 
+    unsigned                 run_thread_depth; /* nesting depth of active
+                                                  ngx_http_lua_run_thread
+                                                  calls on the C stack */
+
+    struct ngx_http_lua_ctx_s  *filter_ctx;    /* replacement response ctx
+                                                  created during
+                                                  filter_finalize */
+
     ngx_chain_t             *out;  /* buffered output chain for HTTP 1.0 */
     ngx_chain_t             *free_bufs;
     ngx_chain_t             *busy_bufs;
@@ -745,6 +753,12 @@ typedef struct ngx_http_lua_ctx_s {
     unsigned         acquired_raw_req_socket:1;  /* whether a raw req socket
                                                     is acquired */
     unsigned         seen_body_data:1;
+    unsigned         abandoned:1;         /* ctx detached by internal redirect
+                                             while on the C stack */
+    unsigned         filter_finalized:1;  /* request finalized by output filter
+                                             while ctx was on the C stack */
+    unsigned         orphaned_subreq:1;   /* subrequest whose parent coroutine
+                                             was abandoned */
 } ngx_http_lua_ctx_t;
 
 
