@@ -33,13 +33,20 @@
 
 #if defined(LIBRESSL_VERSION_NUMBER)
 #define HAVE_LUA_PROXY_SSL  0
+#define HAVE_LUA_SSL_VERIFY 0
 #elif defined(OPENSSL_IS_BORINGSSL)
-#define  HAVE_LUA_PROXY_SSL 0
-#elif defined(SSL_ERROR_WANT_RETRY_VERIFY) &&                                \
-    OPENSSL_VERSION_NUMBER >= 0x30000020uL
-#define  HAVE_LUA_PROXY_SSL 1
+#define HAVE_LUA_PROXY_SSL 0
+#define HAVE_LUA_SSL_VERIFY 0
+#elif defined(SSL_ERROR_WANT_RETRY_VERIFY)
+#if OPENSSL_VERSION_NUMBER >= 0x30000020uL
+#define HAVE_LUA_PROXY_SSL 1
+#endif
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+#define HAVE_LUA_SSL_VERIFY 1
+#endif
 #else
-#define  HAVE_LUA_PROXY_SSL 0
+#define HAVE_LUA_PROXY_SSL 0
+#define HAVE_LUA_SSL_VERIFY 0
 #endif
 
 #endif /* HAVE_PROXY_SSL_PATCH */
@@ -173,6 +180,7 @@ typedef struct {
 #define NGX_HTTP_LUA_CONTEXT_PROXY_SSL_VERIFY   0x00010000
 #define NGX_HTTP_LUA_CONTEXT_PRECONTENT         0x00020000
 #define NGX_HTTP_LUA_CONTEXT_PROXY_SSL_CERT     0x00040000
+#define NGX_HTTP_LUA_CONTEXT_SSL_VERIFY         0x00080000
 
 #define NGX_HTTP_LUA_FFI_NO_REQ_CTX         -100
 #define NGX_HTTP_LUA_FFI_BAD_CONTEXT        -101
@@ -374,6 +382,16 @@ struct ngx_http_lua_srv_conf_s {
         u_char                              *ssl_client_hello_src_key;
         u_char                              *ssl_client_hello_chunkname;
         int                                  ssl_client_hello_src_ref;
+
+#if HAVE_LUA_SSL_VERIFY
+        ngx_http_lua_srv_conf_handler_pt     ssl_verify_handler;
+        ngx_str_t                            ssl_verify_src;
+        u_char                              *ssl_verify_src_key;
+        u_char                              *ssl_verify_chunkname;
+        int                                  ssl_verify_src_ref;
+        ngx_flag_t                           skip_openssl_default_verify;
+#endif
+
 #endif
 
         ngx_http_lua_srv_conf_handler_pt     server_rewrite_handler;
