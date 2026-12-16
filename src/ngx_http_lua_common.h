@@ -657,6 +657,10 @@ typedef struct ngx_http_lua_ctx_s {
                                                   ngx_http_lua_run_thread
                                                   calls on the C stack */
 
+    struct ngx_http_lua_ctx_s  *filter_ctx;    /* replacement response ctx
+                                                  created during
+                                                  filter_finalize */
+
     ngx_chain_t             *out;  /* buffered output chain for HTTP 1.0 */
     ngx_chain_t             *free_bufs;
     ngx_chain_t             *busy_bufs;

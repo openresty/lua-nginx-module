@@ -181,6 +181,9 @@ void ngx_http_lua_request_cleanup_handler(void *data);
 
 void ngx_http_lua_cleanup_abandoned_ctx(ngx_http_request_t *r);
 
+void ngx_http_lua_attach_subreq_ctx(ngx_http_request_t *r,
+    ngx_http_lua_ctx_t *ctx);
+
 ngx_int_t ngx_http_lua_redirect_cleanup_handler(ngx_http_request_t *r);
 
 ngx_int_t ngx_http_lua_run_thread(lua_State *L, ngx_http_request_t *r,
@@ -319,6 +322,10 @@ ngx_http_lua_create_ctx(ngx_http_request_t *r)
 
     ngx_http_lua_init_ctx(r, ctx);
     ngx_http_set_ctx(r, ctx, ngx_http_lua_module);
+
+    if (r != r->main) {
+        ngx_http_lua_attach_subreq_ctx(r, ctx);
+    }
 
     llcf = ngx_http_get_module_loc_conf(r, ngx_http_lua_module);
     if (!llcf->enable_code_cache && r->connection->fd != (ngx_socket_t) -1) {

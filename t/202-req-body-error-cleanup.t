@@ -111,7 +111,273 @@ client intended to send too large chunked body
 
 
 
-=== TEST 2: capture subrequest with non-redirect filter_finalize wakes parent and cleans up subrequest light threads
+=== TEST 2: 413 during ngx.req.read_body() marks plain coroutine.create() capture waiters dead
+--- skip_eval: 6: $ENV{TEST_NGINX_USE_HTTP2} || $ENV{TEST_NGINX_USE_HTTP3}
+--- http_config
+    lua_shared_dict state 1m;
+--- config
+    location = /slow_sub {
+        internal;
+        content_by_lua_block {
+            assert(ngx.shared.state:set("armed", true))
+            ngx.sleep(0.05)
+            ngx.print("slow_sub_ok")
+        }
+    }
+
+    location = /err_lua {
+        internal;
+        content_by_lua_block {
+            ngx.sleep(0.08)
+            ngx.status = 413
+            ngx.print("plain_coro_413")
+        }
+    }
+
+    location = /upload_no_errpage {
+        client_max_body_size 1k;
+
+        content_by_lua_block {
+            ngx.thread.spawn(function()
+                local co = coroutine.create(function()
+                    ngx.location.capture("/slow_sub")
+                    ngx.shared.state:set("ghost", true)
+                end)
+                coroutine.resume(co)
+            end)
+
+            ngx.req.read_body()
+            ngx.say("ok")
+        }
+    }
+
+    location = /upload_errpage {
+        client_max_body_size 1k;
+        error_page 413 /err_lua;
+
+        content_by_lua_block {
+            ngx.thread.spawn(function()
+                local co = coroutine.create(function()
+                    ngx.location.capture("/slow_sub")
+                    ngx.shared.state:set("ghost", true)
+                end)
+                coroutine.resume(co)
+            end)
+
+            ngx.req.read_body()
+            ngx.say("ok")
+        }
+    }
+
+    location = /t {
+        content_by_lua_block {
+            local state = ngx.shared.state
+            state:flush_all()
+
+            for _, uri in ipairs({ "/upload_no_errpage", "/upload_errpage" }) do
+                state:delete("armed")
+
+                local sock = ngx.socket.tcp()
+                sock:settimeout(3000)
+                assert(sock:connect("127.0.0.1", tonumber(ngx.var.server_port)))
+                assert(sock:send("POST " .. uri .. " HTTP/1.1\r\nHost: localhost\r\n"
+                                 .. "Transfer-Encoding: chunked\r\n"
+                                 .. "Connection: close\r\n\r\n"))
+
+                local deadline = ngx.now() + 2
+                while not state:get("armed") do
+                    assert(ngx.now() < deadline, "plain coroutine capture did not arm")
+                    ngx.sleep(0.001)
+                end
+
+                assert(sock:send("800\r\n" .. string.rep("A", 0x800) .. "\r\n"))
+                local resp = assert(sock:receive("*a"))
+                assert(sock:close())
+                assert(resp:find("^HTTP/1%.1 413 ") ~= nil,
+                       "unexpected status for " .. uri .. ": " .. tostring(resp))
+                ngx.sleep(0.08)
+            end
+
+            ngx.say("plain_coro_ok: true")
+            ngx.say("ghost: ", state:get("ghost") or false)
+        }
+    }
+--- request
+GET /t
+--- response_body
+plain_coro_ok: true
+ghost: false
+--- error_log
+client intended to send too large chunked body
+--- no_error_log
+[alert]
+[crit]
+[emerg]
+
+
+
+=== TEST 3: ngx.req.set_uri(uri, true) preserves run_thread_depth across filter_finalize
+--- skip_eval: 6: $::SkipImageFilter
+--- http_config
+    lua_shared_dict state 1m;
+--- config
+    location = /jump_hf {
+        rewrite_by_lua_block {
+            ngx.req.set_uri("/dest_hf", true)
+        }
+    }
+
+    location = /dest_hf {
+        content_by_lua_block {
+            ngx.thread.spawn(function()
+                ngx.sleep(0.05)
+                ngx.shared.state:set("ghost", true)
+            end)
+
+            ngx.say("hello")
+        }
+        header_filter_by_lua_block {
+            ngx.exit(403)
+        }
+    }
+
+    location = /jump_img {
+        rewrite_by_lua_block {
+            ngx.req.set_uri("/dest_img", true)
+        }
+    }
+
+    location = /dest_img {
+        image_filter rotate 90;
+
+        content_by_lua_block {
+            ngx.thread.spawn(function()
+                ngx.sleep(0.05)
+                ngx.shared.state:set("ghost", true)
+            end)
+
+            ngx.print("invalid image")
+        }
+    }
+
+    location = /t {
+        content_by_lua_block {
+            local state = ngx.shared.state
+            state:flush_all()
+
+            local res = ngx.location.capture("/jump_hf")
+
+            local sock = ngx.socket.tcp()
+            sock:settimeout(2000)
+            assert(sock:connect("127.0.0.1", tonumber(ngx.var.server_port)))
+            assert(sock:send("GET /jump_img HTTP/1.1\r\nHost: localhost\r\n"
+                             .. "Connection: close\r\n\r\n"))
+            local resp = assert(sock:receive("*a"))
+            assert(sock:close())
+
+            ngx.sleep(0.08)
+            ngx.say("cap_hf: ", res.status)
+            ngx.say("main_img_415: ", resp:find("^HTTP/1%.1 415 ") ~= nil)
+            ngx.say("ghost: ", state:get("ghost") or false)
+        }
+    }
+--- request
+GET /t
+--- response_body
+cap_hf: 403
+main_img_415: true
+ghost: false
+--- no_error_log
+[error]
+[alert]
+[crit]
+[emerg]
+
+
+
+=== TEST 4: replacement response header_filter ngx.ctx is preserved in log_by_lua after filter_finalize
+--- skip_eval: 6: $::SkipImageFilter
+--- http_config
+    lua_shared_dict state 1m;
+--- config
+    location = /img_ctx {
+        image_filter rotate 90;
+
+        content_by_lua_block {
+            ngx.ctx.status = 999
+            ngx.print("invalid image")
+            ngx.shared.state:set("img_phase", ngx.get_phase())
+        }
+        header_filter_by_lua_block {
+            ngx.ctx.status = ngx.status
+        }
+        log_by_lua_block {
+            ngx.shared.state:set("img_logged", ngx.ctx.status)
+        }
+    }
+
+    location = /ims_ctx {
+        content_by_lua_block {
+            ngx.ctx.status = 999
+            ngx.header["Last-Modified"] = ngx.http_time(ngx.time())
+            ngx.send_headers()
+            ngx.shared.state:set("ims_phase", ngx.get_phase())
+        }
+        header_filter_by_lua_block {
+            ngx.ctx.status = ngx.status
+        }
+        log_by_lua_block {
+            ngx.shared.state:set("ims_logged", ngx.ctx.status)
+        }
+    }
+
+    location = /t {
+        content_by_lua_block {
+            local state = ngx.shared.state
+            state:flush_all()
+
+            local sock = ngx.socket.tcp()
+            sock:settimeout(2000)
+            assert(sock:connect("127.0.0.1", tonumber(ngx.var.server_port)))
+            assert(sock:send("GET /img_ctx HTTP/1.1\r\nHost: localhost\r\n"
+                             .. "Connection: close\r\n\r\n"))
+            local resp1 = assert(sock:receive("*a"))
+            assert(sock:close())
+            assert(resp1:find("^HTTP/1%.1 415 ") ~= nil)
+
+            local sock2 = ngx.socket.tcp()
+            sock2:settimeout(2000)
+            assert(sock2:connect("127.0.0.1", tonumber(ngx.var.server_port)))
+            assert(sock2:send("GET /ims_ctx HTTP/1.1\r\nHost: localhost\r\n"
+                              .. "If-Unmodified-Since: Wed, 01 Jan 2020 07:28:00 GMT\r\n"
+                              .. "Connection: close\r\n\r\n"))
+            local resp2 = assert(sock2:receive("*a"))
+            assert(sock2:close())
+            assert(resp2:find("^HTTP/1%.1 412 ") ~= nil)
+
+            ngx.sleep(0.01)
+            ngx.say("img_phase: ", state:get("img_phase"))
+            ngx.say("img_logged: ", state:get("img_logged"))
+            ngx.say("ims_phase: ", state:get("ims_phase"))
+            ngx.say("ims_logged: ", state:get("ims_logged"))
+        }
+    }
+--- request
+GET /t
+--- response_body
+img_phase: content
+img_logged: 415
+ims_phase: content
+ims_logged: 412
+--- no_error_log
+unknown phase: 0
+[alert]
+[crit]
+[emerg]
+
+
+
+=== TEST 5: capture subrequest with non-redirect filter_finalize wakes parent and cleans up subrequest light threads
 --- http_config
     lua_shared_dict state 1m;
 --- config
@@ -189,7 +455,7 @@ ghost: false
 
 
 
-=== TEST 3: filter_finalize redirect during last_buf flush in ngx.exit(200) and access_by_lua implicit EOF
+=== TEST 6: filter_finalize redirect during last_buf flush in ngx.exit(200) and access_by_lua implicit EOF
 --- skip_eval: 6: $::SkipImageFilter
 --- http_config
     lua_shared_dict state 1m;
@@ -271,7 +537,7 @@ attempt to set ngx.status
 
 
 
-=== TEST 4: 400 bad chunk during ngx.req.read_body() aborts pending cosocket before named error_page
+=== TEST 7: 400 bad chunk during ngx.req.read_body() aborts pending cosocket before named error_page
 --- skip_eval: 6: $ENV{TEST_NGINX_USE_HTTP2} || $ENV{TEST_NGINX_USE_HTTP3}
 --- http_config
     lua_shared_dict state 1m;
@@ -360,7 +626,7 @@ client sent invalid chunked body
 
 
 
-=== TEST 5: 413 during ngx.req.read_body() does not leak light thread into Lua error_page ctx
+=== TEST 8: 413 during ngx.req.read_body() does not leak light thread into Lua error_page ctx
 --- skip_eval: 7: $ENV{TEST_NGINX_USE_HTTP2} || $ENV{TEST_NGINX_USE_HTTP3}
 --- http_config
     lua_shared_dict state 1m;
@@ -443,7 +709,7 @@ attempt to set ngx.status
 
 
 
-=== TEST 6: cosocket connect completing during read_body empty write handler still cleans up on 413
+=== TEST 9: cosocket connect completing during read_body empty write handler still cleans up on 413
 --- skip_eval: 7: $ENV{TEST_NGINX_USE_HTTP2} || $ENV{TEST_NGINX_USE_HTTP3}
 --- http_config
     lua_shared_dict state 1m;
@@ -529,7 +795,7 @@ attempt to set ngx.status
 
 
 
-=== TEST 7: filter_finalize redirect and non-redirect during ngx.eof() clean up pending light threads
+=== TEST 10: filter_finalize redirect and non-redirect during ngx.eof() clean up pending light threads
 --- skip_eval: 6: $::SkipImageFilter
 --- http_config
     lua_shared_dict state 1m;
@@ -654,7 +920,7 @@ attempt to set ngx.status
 
 
 
-=== TEST 8: 413 without error_page aborts pending light thread before lingering_close and preserves ngx.ctx
+=== TEST 11: 413 without error_page aborts pending light thread before lingering_close and preserves ngx.ctx
 --- skip_eval: 6: $ENV{TEST_NGINX_USE_HTTP2} || $ENV{TEST_NGINX_USE_HTTP3}
 --- http_config
     lua_shared_dict state 1m;
@@ -735,7 +1001,7 @@ client intended to send too large chunked body
 
 
 
-=== TEST 9: 413 during ngx.req.read_body() with pending ngx.location.capture subrequest and error_page
+=== TEST 12: 413 during ngx.req.read_body() with pending ngx.location.capture subrequest and error_page
 --- skip_eval: 6: $ENV{TEST_NGINX_USE_HTTP2} || $ENV{TEST_NGINX_USE_HTTP3}
 --- http_config
     lua_shared_dict state 1m;
@@ -869,7 +1135,7 @@ client intended to send too large chunked body
 
 
 
-=== TEST 10: 413 in access_by_lua ngx.req.read_body() cleans up semaphore waiter and cosocket before error_page
+=== TEST 13: 413 in access_by_lua ngx.req.read_body() cleans up semaphore waiter and cosocket before error_page
 --- skip_eval: 6: $ENV{TEST_NGINX_USE_HTTP2} || $ENV{TEST_NGINX_USE_HTTP3}
 --- http_config
     lua_package_path "../lua-resty-core/lib/?.lua;../lua-resty-lrucache/lib/?.lua;;";
@@ -976,7 +1242,7 @@ client intended to send too large chunked body
 
 
 
-=== TEST 11: normal small body with concurrent cosocket light thread and error_page succeeds
+=== TEST 14: normal small body with concurrent cosocket light thread and error_page succeeds
 --- http_config
     lua_shared_dict state 1m;
 --- config
@@ -1027,7 +1293,7 @@ body=hello sub=backend_ok
 
 
 
-=== TEST 12: HTTP/2 DATA frame 413 during ngx.req.read_body() aborts pending cosocket before non-Lua error_page
+=== TEST 15: HTTP/2 DATA frame 413 during ngx.req.read_body() aborts pending cosocket before non-Lua error_page
 --- skip_eval: 6: $::SkipH2
 --- http_config
     lua_shared_dict state 1m;
