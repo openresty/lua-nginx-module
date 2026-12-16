@@ -98,7 +98,7 @@ ngx_http_lua_precontent_handler(ngx_http_request_t *r)
         }
 
         if (rc == NGX_OK
-            && (r->header_sent
+            && (r->header_sent || ctx->header_sent
                 || (r->headers_out.status != 0 && ctx->out != NULL)))
         {
             dd("header already sent");
@@ -107,17 +107,7 @@ ngx_http_lua_precontent_handler(ngx_http_request_t *r)
              * so it is no longer safe to proceed to later phases
              * which may generate responses again */
 
-            if (!ctx->eof) {
-                dd("eof not yet sent");
-
-                rc = ngx_http_lua_send_chain_link(r, ctx, NULL
-                                                  /* indicate last_buf */);
-                if (rc == NGX_ERROR || rc > NGX_OK) {
-                    return rc;
-                }
-            }
-
-            return NGX_HTTP_OK;
+            return ngx_http_lua_finalize_non_content_output(r, ctx);
         }
 
         return NGX_DECLINED;
@@ -347,7 +337,7 @@ ngx_http_lua_precontent_by_chunk(lua_State *L, ngx_http_request_t *r)
     }
 
     if (rc == NGX_OK
-        && (r->header_sent
+        && (r->header_sent || ctx->header_sent
             || (r->headers_out.status != 0 && ctx->out != NULL)))
     {
         dd("header already sent");
@@ -356,17 +346,7 @@ ngx_http_lua_precontent_by_chunk(lua_State *L, ngx_http_request_t *r)
          * so it is no longer safe to proceed to later phases
          * which may generate responses again */
 
-        if (!ctx->eof) {
-            dd("eof not yet sent");
-
-            rc = ngx_http_lua_send_chain_link(r, ctx, NULL
-                                              /* indicate last_buf */);
-            if (rc == NGX_ERROR || rc > NGX_OK) {
-                return rc;
-            }
-        }
-
-        return NGX_HTTP_OK;
+        return ngx_http_lua_finalize_non_content_output(r, ctx);
     }
 
     return NGX_DECLINED;
