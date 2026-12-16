@@ -174,6 +174,7 @@ ngx_http_lua_ssl_verify_handler(X509_STORE_CTX *x509_store, void *arg)
 {
     lua_State                       *L;
     ngx_int_t                        rc;
+    ngx_uint_t                       reusable;
     ngx_connection_t                *c, *fc;
     ngx_http_request_t              *r = NULL;
     ngx_pool_cleanup_t              *cln;
@@ -227,6 +228,21 @@ ngx_http_lua_ssl_verify_handler(X509_STORE_CTX *x509_store, void *arg)
 #if (nginx_version < 1017009)
     ngx_reusable_connection(c, 0);
 #endif
+
+    /*
+     * A QUIC connection stays reusable during its handshake.  Once
+     * worker_connections run low, ngx_get_connection() for the fake
+     * connection below, or for a cosocket in the Lua code, would drain
+     * this very connection: close and free it under the handler.  Keep
+     * it off the reusable queue for as long as the handler runs, yields
+     * included, as ngx_quic_create_stream() does around its own
+     * ngx_get_connection() call.
+     */
+    reusable = c->reusable;
+
+    if (reusable) {
+        ngx_reusable_connection(c, 0);
+    }
 
     hc = c->data;
 
@@ -285,6 +301,7 @@ ngx_http_lua_ssl_verify_handler(X509_STORE_CTX *x509_store, void *arg)
     cctx->exit_code = 1;  /* successful by default */
     cctx->connection = c;
     cctx->request = r;
+    cctx->reusable = reusable;
     cctx->entered_ssl_verify_handler = 1;
     cctx->done = 0;
 
@@ -350,6 +367,10 @@ ngx_http_lua_ssl_verify_handler(X509_STORE_CTX *x509_store, void *arg)
          */
         X509_STORE_CTX_set_error(x509_store, verify_ctx->result);
 
+        if (reusable) {
+            ngx_reusable_connection(c, 1);
+        }
+
         return cctx->exit_code;
     }
 
@@ -391,6 +412,10 @@ failed:
         ngx_http_lua_close_fake_connection(fc);
     }
 
+    if (reusable) {
+        ngx_reusable_connection(c, 1);
+    }
+
     return 0; /* verify failure or error */
 }
 
@@ -416,6 +441,10 @@ ngx_http_lua_ssl_verify_done(void *data)
     }
 
     c = cctx->connection;
+
+    if (cctx->reusable) {
+        ngx_reusable_connection(c, 1);
+    }
 
     c->log->action = "SSL handshaking";
 
