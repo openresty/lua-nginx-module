@@ -176,6 +176,10 @@ void ngx_http_lua_request_cleanup(ngx_http_lua_ctx_t *ctx, int forcible);
 
 void ngx_http_lua_request_cleanup_handler(void *data);
 
+void ngx_http_lua_cleanup_abandoned_ctx(ngx_http_request_t *r);
+
+ngx_int_t ngx_http_lua_redirect_cleanup_handler(ngx_http_request_t *r);
+
 ngx_int_t ngx_http_lua_run_thread(lua_State *L, ngx_http_request_t *r,
     ngx_http_lua_ctx_t *ctx, volatile int nret);
 

@@ -37,6 +37,7 @@ extern ngx_str_t  ngx_http_lua_trace_method;
 typedef struct ngx_http_lua_post_subrequest_data_s {
     ngx_http_lua_ctx_t          *ctx;
     ngx_http_lua_co_ctx_t       *pr_co_ctx;
+    ngx_http_lua_ctx_t          *pr_ctx;
 
 } ngx_http_lua_post_subrequest_data_t;
 
