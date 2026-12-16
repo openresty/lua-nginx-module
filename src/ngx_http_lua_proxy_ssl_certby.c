@@ -246,6 +246,10 @@ ngx_http_lua_proxy_ssl_cert_handler(ngx_ssl_conn_t *ssl_conn, void *data)
         }
 
         cctx->ctx_ref = LUA_NOREF;
+        cctx->pool = ngx_create_pool(128, c->log);
+        if (cctx->pool == NULL) {
+            goto failed;
+        }
 
         dd("setting cctx");
 
@@ -253,11 +257,6 @@ ngx_http_lua_proxy_ssl_cert_handler(ngx_ssl_conn_t *ssl_conn, void *data)
                             ngx_http_lua_ssl_ctx_index, cctx) == 0)
         {
             ngx_ssl_error(NGX_LOG_ALERT, c->log, 0, "SSL_set_ex_data() failed");
-            goto failed;
-        }
-
-        cctx->pool = ngx_create_pool(128, c->log);
-        if (cctx->pool == NULL) {
             goto failed;
         }
     }
