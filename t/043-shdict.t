@@ -2531,3 +2531,76 @@ live: true nil
 forever: 0 nil
 --- no_error_log
 [error]
+
+
+
+=== TEST 95: incr() with init creates the larger of two keys with the same crc32
+--- http_config
+    lua_shared_dict dogs 1m;
+--- config
+    location = /test {
+        content_by_lua_block {
+            local dogs = ngx.shared.dogs
+
+            -- both keys hash to 0xb79e4de0, and a < b
+            local a = "__ngx_prom__key_40714"
+            local b = 'http_latency_bucket{type="upstream",code="200",'
+                      .. 'route="bench_397",service="",'
+                      .. 'node_domain="backend",st="h",le="00200.0"}'
+
+            ngx.say(ngx.crc32_short(a) == ngx.crc32_short(b))
+
+            dogs:set(a, "slot")
+            ngx.say("incr: ", (dogs:incr(b, 1, 0)))
+            ngx.say("a: ", dogs:get(a))
+            ngx.say("b: ", dogs:get(b))
+            ngx.say("incr: ", (dogs:incr(b, 1)))
+        }
+    }
+--- request
+GET /test
+--- response_body
+true
+incr: 1
+a: slot
+b: 1
+incr: 2
+--- no_error_log
+[error]
+
+
+
+=== TEST 96: incr() with init creates the smaller of two keys with the same crc32
+--- http_config
+    lua_shared_dict dogs 1m;
+--- config
+    location = /test {
+        content_by_lua_block {
+            local dogs = ngx.shared.dogs
+
+            -- both keys hash to 0xb79e4de0, and a < b
+            local a = "__ngx_prom__key_40714"
+            local b = 'http_latency_bucket{type="upstream",code="200",'
+                      .. 'route="bench_397",service="",'
+                      .. 'node_domain="backend",st="h",le="00200.0"}'
+
+            dogs:set(b, "slot")
+
+            -- leave a free node of the same size holding "~" bytes
+            local tmp = string.rep("~", #a)
+            dogs:set(tmp, 0)
+            dogs:delete(tmp)
+
+            ngx.say("incr: ", (dogs:incr(a, 1, 0)))
+            ngx.say("a: ", dogs:get(a))
+            ngx.say("b: ", dogs:get(b))
+        }
+    }
+--- request
+GET /test
+--- response_body
+incr: 1
+a: 1
+b: slot
+--- no_error_log
+[error]
