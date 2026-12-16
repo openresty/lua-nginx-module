@@ -1540,8 +1540,8 @@ ngx_http_lua_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
 
         if (sscf->verify == 0) {
             ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                    "ssl_verify_client can't be off "
-                    "when using ssl_verify_by_lua*");
+                          "ssl_verify_client can't be off "
+                          "when using ssl_verify_by_lua*");
 
             return NGX_CONF_ERROR;
         }
