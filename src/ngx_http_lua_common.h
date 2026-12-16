@@ -29,7 +29,7 @@
 /* introduce OPENSSL_IS_BORINGSSL and LIBRESSL_VERSION_NUMBER */
 #include <openssl/ssl.h>
 
-#if defined(HAVE_PROXY_SSL_PATCH) || defined(HAVE_SSL_VERIFY_PATCH)
+#ifdef HAVE_PROXY_SSL_PATCH
 
 #if defined(LIBRESSL_VERSION_NUMBER)
 #define HAVE_LUA_PROXY_SSL  0
@@ -49,7 +49,7 @@
 #define HAVE_LUA_SSL_VERIFY 0
 #endif
 
-#endif
+#endif /* HAVE_PROXY_SSL_PATCH */
 #endif /* NGX_HTTP_SSL */
 
 
