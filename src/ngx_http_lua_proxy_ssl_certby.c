@@ -246,6 +246,20 @@ ngx_http_lua_proxy_ssl_cert_handler(ngx_ssl_conn_t *ssl_conn, void *data)
         }
 
         cctx->ctx_ref = LUA_NOREF;
+
+        dd("setting cctx");
+
+        if (SSL_set_ex_data(c->ssl->connection,
+                            ngx_http_lua_ssl_ctx_index, cctx) == 0)
+        {
+            ngx_ssl_error(NGX_LOG_ALERT, c->log, 0, "SSL_set_ex_data() failed");
+            goto failed;
+        }
+
+        cctx->pool = ngx_create_pool(128, c->log);
+        if (cctx->pool == NULL) {
+            goto failed;
+        }
     }
 
     cctx->connection = c;
@@ -254,19 +268,6 @@ ngx_http_lua_proxy_ssl_cert_handler(ngx_ssl_conn_t *ssl_conn, void *data)
     cctx->original_request_count = r->main->count;
     cctx->done = 0;
     cctx->entered_proxy_ssl_cert_handler = 1;
-    cctx->pool = ngx_create_pool(128, c->log);
-    if (cctx->pool == NULL) {
-        goto failed;
-    }
-
-    dd("setting cctx");
-
-    if (SSL_set_ex_data(c->ssl->connection, ngx_http_lua_ssl_ctx_index,
-                        cctx) == 0)
-    {
-        ngx_ssl_error(NGX_LOG_ALERT, c->log, 0, "SSL_set_ex_data() failed");
-        goto failed;
-    }
 
     llcf = ngx_http_get_module_loc_conf(r, ngx_http_lua_module);
 
