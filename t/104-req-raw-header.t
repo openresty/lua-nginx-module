@@ -4,7 +4,7 @@ our $SkipReason;
 
 BEGIN {
     if ($ENV{TEST_NGINX_USE_HTTP3}) {
-        $SkipReason = "http3 does not support ngx.req.raw_header()";
+        $SkipReason = "HTTP/3 cases live in t/104-req-raw-header-http3.t";
     }
 }
 
@@ -1087,3 +1087,125 @@ raw header: GET /t HTTP/1.1
 Host: localhost
 Connection: close
 Foo: bar
+
+
+
+=== TEST 37: HTTP/2: decoded header block with pseudo-headers (any pseudo-header order)
+--- http2
+--- config
+    location /t {
+        content_by_lua_block {
+            ngx.print(ngx.req.raw_header())
+        }
+    }
+--- request
+GET /t
+--- more_headers
+Foo: bar
+Foo: baz
+--- response_body_like chomp
+^(?:(?::method: GET|:scheme: http|:authority: localhost(?::\d+)?|:path: /t)\r\n){4}foo: bar\r\nfoo: baz\r\n\r\n$
+--- no_error_log
+[error]
+
+
+
+=== TEST 38: HTTP/2: no request line drops the pseudo-headers
+--- http2
+--- config
+    location /t {
+        content_by_lua_block {
+            ngx.print(ngx.req.raw_header(true))
+        }
+    }
+--- request
+GET /t
+--- more_headers
+Foo: bar
+Foo: baz
+--- response_body eval
+qq{foo: bar\r
+foo: baz\r
+\r
+}
+--- no_error_log
+[error]
+
+
+
+=== TEST 39: HTTP/2: the block is what the client sent, regardless of set_header/clear_header
+--- http2
+--- config
+    location /t {
+        content_by_lua_block {
+            ngx.req.clear_header("Foo")
+            ngx.req.set_header("Bar", "baz")
+            ngx.print(ngx.req.raw_header(true))
+            ngx.print(ngx.req.raw_header(true))
+        }
+    }
+--- request
+GET /t
+--- more_headers
+Foo: bar
+--- response_body eval
+qq{foo: bar\r
+\r
+foo: bar\r
+\r
+}
+--- no_error_log
+[error]
+
+
+
+=== TEST 40: HTTP/2: subrequests see the main request's header block
+--- http2
+--- config
+    location /t {
+        content_by_lua_block {
+            local res = ngx.location.capture("/sub")
+            ngx.print(res.body)
+        }
+    }
+
+    location /sub {
+        content_by_lua_block {
+            ngx.print(ngx.req.raw_header(true))
+        }
+    }
+--- request
+GET /t
+--- more_headers
+Foo: bar
+--- response_body eval
+qq{foo: bar\r
+\r
+}
+--- no_error_log
+[error]
+
+
+
+=== TEST 41: HTTP/2: cookie fields stay split and in place as the client sent them
+--- http2
+--- config
+    location /t {
+        content_by_lua_block {
+            ngx.print(ngx.req.raw_header(true))
+        }
+    }
+--- request
+GET /t
+--- more_headers
+Cookie: a=1
+Foo: bar
+Cookie: b=2
+--- response_body eval
+qq{cookie: a=1\r
+foo: bar\r
+cookie: b=2\r
+\r
+}
+--- no_error_log
+[error]

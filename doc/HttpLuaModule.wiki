@@ -4153,7 +4153,34 @@ outputs something like this:
 
 This method was first introduced in the <code>v0.7.17</code> release.
 
-This method does not work in HTTP/2 requests yet.
+For HTTP/2 and HTTP/3 requests, which carry no textual header on the wire,
+this method returns the decoded header block as the client sent it: the
+pseudo-header fields <code>:method</code>, <code>:scheme</code>,
+<code>:authority</code> and <code>:path</code> followed by the regular header
+fields, all in arrival order, one <code>name: value CRLF</code> per line and
+a terminating <code>CRLF</code>. For example,
+
+<geshi lang="text">
+    :method: GET
+    :scheme: https
+    :authority: example.com
+    :path: /t
+    accept: */*
+    foo: bar
+
+</geshi>
+
+Passing <code>true</code> as <code>no_request_line</code> drops the
+pseudo-header fields, which play the role of the HTTP/1.x request line.
+Unlike <code>ngx.req.get_headers()</code>, the result is not affected by
+[[#ngx.req.set_header|ngx.req.set_header]] or
+[[#ngx.req.clear_header|ngx.req.clear_header]], and header fields that Nginx
+itself merges or converts while processing the request (such as
+<code>cookie</code> and <code>:authority</code>) are returned as sent. Header
+field names are lowercase, as HTTP/2 and HTTP/3 require on the wire.
+
+This requires an Nginx build with <code>ngx_http_raw_header_block</code>
+support; with a stock Nginx this method fails for HTTP/2 and HTTP/3 requests.
 
 == ngx.req.get_method ==
 
