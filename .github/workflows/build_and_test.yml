@@ -36,6 +36,10 @@ jobs:
             TEST_NGINX_USE_HTTP3: "1"
             TEST_NGINX_QUIC_IDLE_TIMEOUT: "3"
 
+          - name: "nginx 1.31.11 + AWS-LC (build only)"
+            NGINX_VERSION: "1.31.11"
+            AWSLC: "1"
+
           - name: "nginx 1.31.11 + OpenSSL + ASan"
             NGINX_VERSION: "1.31.11"
             # ASan slows every request down, so allow more time than the
@@ -65,6 +69,7 @@ jobs:
       NGX_BUILD_JOBS: 3
       CC: gcc
       DRIZZLE_VER: "2011.07.21"
+      AWSLC_VER: "5.18.0"
       LUAJIT_PREFIX: /opt/luajit21
       LUAJIT_LIB: /opt/luajit21/lib
       LUAJIT_INC: /opt/luajit21/include/luajit-2.1
@@ -270,6 +275,19 @@ jobs:
           sudo mkdir -p $OPENSSL_PREFIX
           sudo tar -C $OPENSSL_PREFIX -xf boringssl-20230902-x64-focal.tar.gz --strip-components=1
 
+      - name: Set up AWS-LC
+        if: matrix.AWSLC == '1'
+        run: |
+          wget -q -O aws-lc.tar.gz https://github.com/aws/aws-lc/archive/refs/tags/v$AWSLC_VER.tar.gz
+          tar xzf aws-lc.tar.gz
+          cmake -S aws-lc-$AWSLC_VER -B aws-lc-build -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON -DBUILD_TESTING=OFF -DBUILD_TOOL=OFF -DDISABLE_GO=ON \
+            -DCMAKE_INSTALL_PREFIX=$OPENSSL_PREFIX -DCMAKE_INSTALL_LIBDIR=lib \
+            > build.log 2>&1 || (cat build.log && exit 1)
+          cmake --build aws-lc-build -j$JOBS > build.log 2>&1 || (cat build.log && exit 1)
+          sudo rm -fr $OPENSSL_PREFIX
+          sudo cmake --install aws-lc-build > build.log 2>&1 || (cat build.log && exit 1)
+
       - name: Build nginx
         run: |
           export LD_LIBRARY_PATH=$LUAJIT_LIB:$LD_LIBRARY_PATH
@@ -345,7 +363,7 @@ jobs:
           done
 
       - name: Run tests
-        if: matrix.ASAN != '1'
+        if: matrix.ASAN != '1' && matrix.AWSLC != '1'
         run: |
           export LD_LIBRARY_PATH=$LUAJIT_LIB:$PWD/mockeagain:$LD_LIBRARY_PATH
           export PATH=$PWD/work/nginx/sbin:$PWD/openresty-devel-utils:/opt/curl/bin:$PATH
