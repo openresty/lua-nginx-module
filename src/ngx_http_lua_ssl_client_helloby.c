@@ -98,9 +98,9 @@ ngx_http_lua_ssl_client_hello_by_lua(ngx_conf_t *cf, ngx_command_t *cmd,
 {
 #ifndef SSL_ERROR_WANT_CLIENT_HELLO_CB
 
-    ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
-                  "at least OpenSSL 1.1.1 required but found "
-                  OPENSSL_VERSION_TEXT);
+    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                       "\"%V\" directive is not supported on this platform",
+                       &cmd->name);
 
     return NGX_CONF_ERROR;
 
