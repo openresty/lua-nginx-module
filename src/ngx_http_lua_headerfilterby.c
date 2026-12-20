@@ -143,6 +143,11 @@ ngx_http_lua_header_filter_by_chunk(lua_State *L, ngx_http_request_t *r)
 
         rc = ngx_http_filter_finalize_request(r, &ngx_http_lua_module,
                                               ctx->exit_code);
+        if (ctx->run_thread_depth > 0 && !ctx->abandoned) {
+            ctx->filter_finalized = 1;
+            ctx->filter_ctx = ngx_http_get_module_ctx(r, ngx_http_lua_module);
+        }
+
         if (rc == NGX_ERROR || rc == NGX_AGAIN) {
             return rc;
         }
@@ -244,6 +249,8 @@ ngx_http_lua_header_filter(ngx_http_request_t *r)
 
     ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "lua header filter for user lua code, uri \"%V\"", &r->uri);
+
+    ngx_http_lua_cleanup_abandoned_ctx(r);
 
     llcf = ngx_http_get_module_loc_conf(r, ngx_http_lua_module);
 

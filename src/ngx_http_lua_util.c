@@ -108,6 +108,9 @@ ngx_uint_t  ngx_http_lua_content_length_hash = 0;
 
 static ngx_int_t ngx_http_lua_send_http10_headers(ngx_http_request_t *r,
     ngx_http_lua_ctx_t *ctx);
+static void ngx_http_lua_check_filter_finalize(ngx_http_request_t *r,
+    ngx_http_lua_ctx_t *ctx, ngx_uint_t uri_changes, ngx_uint_t prev_ff,
+    ngx_uint_t prev_err);
 static void ngx_http_lua_init_registry(lua_State *L, ngx_log_t *log);
 static void ngx_http_lua_init_globals(lua_State *L, ngx_cycle_t *cycle,
     ngx_http_lua_main_conf_t *lmcf, ngx_log_t *log);
@@ -118,6 +121,10 @@ static void ngx_http_lua_inject_global_write_guard(lua_State *L,
 static void ngx_http_lua_set_path(ngx_cycle_t *cycle, lua_State *L, int tab_idx,
     const char *fieldname, const char *path, const char *default_path,
     ngx_log_t *log);
+static void ngx_http_lua_do_cleanup_abandoned_ctx(ngx_http_request_t *r,
+    ngx_flag_t redirected);
+static ngx_int_t ngx_http_lua_do_run_thread(lua_State *L,
+    ngx_http_request_t *r, ngx_http_lua_ctx_t *ctx, volatile int nrets);
 static ngx_int_t ngx_http_lua_handle_exec(lua_State *L, ngx_http_request_t *r,
     ngx_http_lua_ctx_t *ctx);
 static ngx_int_t ngx_http_lua_handle_exit(lua_State *L, ngx_http_request_t *r,
@@ -539,6 +546,7 @@ ngx_http_lua_send_header_if_needed(ngx_http_request_t *r,
     ngx_http_lua_ctx_t *ctx)
 {
     ngx_int_t            rc;
+    ngx_uint_t           uri_changes, prev_ff, prev_err;
 
     dd("send header if needed: %d", r->header_sent || ctx->header_sent);
 
@@ -560,10 +568,14 @@ ngx_http_lua_send_header_if_needed(ngx_http_request_t *r,
 
         if (!ctx->buffering) {
             dd("sending headers");
+            uri_changes = r->uri_changes;
+            prev_ff = r->filter_finalize;
+            prev_err = r->connection->error;
+
             rc = ngx_http_send_header(r);
-            if (r->filter_finalize) {
-                ngx_http_set_ctx(r, ctx, ngx_http_lua_module);
-            }
+
+            ngx_http_lua_check_filter_finalize(r, ctx, uri_changes, prev_ff,
+                                               prev_err);
 
             ctx->header_sent = 1;
             return rc;
@@ -579,6 +591,7 @@ ngx_http_lua_send_chain_link(ngx_http_request_t *r, ngx_http_lua_ctx_t *ctx,
     ngx_chain_t *in)
 {
     ngx_int_t                     rc;
+    ngx_uint_t                    uri_changes, prev_ff, prev_err;
     ngx_chain_t                  *cl;
     ngx_chain_t                 **ll;
     ngx_http_lua_loc_conf_t      *llcf;
@@ -646,8 +659,14 @@ ngx_http_lua_send_chain_link(ngx_http_request_t *r, ngx_http_lua_ctx_t *ctx,
             }
 
             if (ctx->out) {
+                uri_changes = r->uri_changes;
+                prev_ff = r->filter_finalize;
+                prev_err = r->connection->error;
 
                 rc = ngx_http_lua_output_filter(r, ctx->out);
+
+                ngx_http_lua_check_filter_finalize(r, ctx, uri_changes,
+                                                   prev_ff, prev_err);
 
                 if (rc == NGX_ERROR || rc >= NGX_HTTP_SPECIAL_RESPONSE) {
                     return rc;
@@ -662,7 +681,14 @@ ngx_http_lua_send_chain_link(ngx_http_request_t *r, ngx_http_lua_ctx_t *ctx,
         ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                        "lua sending last buf of the response body");
 
+        uri_changes = r->uri_changes;
+        prev_ff = r->filter_finalize;
+        prev_err = r->connection->error;
+
         rc = ngx_http_lua_send_special(r, NGX_HTTP_LAST);
+
+        ngx_http_lua_check_filter_finalize(r, ctx, uri_changes, prev_ff,
+                                           prev_err);
 
         if (rc == NGX_ERROR || rc >= NGX_HTTP_SPECIAL_RESPONSE) {
             return rc;
@@ -686,7 +712,75 @@ ngx_http_lua_send_chain_link(ngx_http_request_t *r, ngx_http_lua_ctx_t *ctx,
         return NGX_OK;
     }
 
-    return ngx_http_lua_output_filter(r, in);
+    uri_changes = r->uri_changes;
+    prev_ff = r->filter_finalize;
+    prev_err = r->connection->error;
+
+    rc = ngx_http_lua_output_filter(r, in);
+
+    ngx_http_lua_check_filter_finalize(r, ctx, uri_changes, prev_ff, prev_err);
+
+    return rc;
+}
+
+
+ngx_int_t
+ngx_http_lua_finalize_non_content_output(ngx_http_request_t *r,
+    ngx_http_lua_ctx_t *ctx)
+{
+    ngx_int_t   rc;
+
+    if (!ctx->eof) {
+        dd("eof not yet sent");
+
+        rc = ngx_http_lua_send_chain_link(r, ctx, NULL /* indicate last_buf */);
+
+        if (ctx->abandoned) {
+            ngx_http_lua_finalize_request(r, NGX_DONE);
+            return NGX_DONE;
+        }
+
+        if (ctx->filter_finalized) {
+            r->filter_finalize = 0;
+            return NGX_HTTP_OK;
+        }
+
+        if (rc == NGX_ERROR || rc > NGX_OK) {
+            return rc;
+        }
+    }
+
+    return NGX_HTTP_OK;
+}
+
+
+static void
+ngx_http_lua_check_filter_finalize(ngx_http_request_t *r,
+    ngx_http_lua_ctx_t *ctx, ngx_uint_t uri_changes, ngx_uint_t prev_ff,
+    ngx_uint_t prev_err)
+{
+    ngx_connection_t            *c;
+
+    if (r->uri_changes != uri_changes) {
+        ctx->abandoned = 1;
+
+    } else if (!prev_ff && r->filter_finalize) {
+        ctx->filter_finalized = 1;
+        ctx->eof = 1;
+        ctx->filter_ctx = ngx_http_get_module_ctx(r, ngx_http_lua_module);
+
+        if (ctx->run_thread_depth > 0) {
+            ngx_http_set_ctx(r, ctx, ngx_http_lua_module);
+        }
+    }
+
+    c = r->connection;
+
+    if (!prev_err && (ctx->abandoned || ctx->filter_finalized)
+        && !c->read->error && !c->write->error)
+    {
+        c->error = 0;
+    }
 }
 
 
@@ -758,6 +852,7 @@ ngx_http_lua_send_http10_headers(ngx_http_request_t *r,
     off_t                size;
     ngx_chain_t         *cl;
     ngx_int_t            rc;
+    ngx_uint_t           uri_changes, prev_ff, prev_err;
 
     if (r->header_sent || ctx->header_sent) {
         return NGX_OK;
@@ -780,7 +875,14 @@ ngx_http_lua_send_http10_headers(ngx_http_request_t *r,
 
 send:
 
+    uri_changes = r->uri_changes;
+    prev_ff = r->filter_finalize;
+    prev_err = r->connection->error;
+
     rc = ngx_http_send_header(r);
+
+    ngx_http_lua_check_filter_finalize(r, ctx, uri_changes, prev_ff, prev_err);
+
     ctx->header_sent = 1;
     return rc;
 }
@@ -1073,6 +1175,124 @@ ngx_http_lua_request_cleanup_handler(void *data)
 }
 
 
+static void
+ngx_http_lua_do_cleanup_abandoned_ctx(ngx_http_request_t *r,
+    ngx_flag_t redirected)
+{
+    ngx_pool_cleanup_t          *cln;
+    ngx_http_lua_ctx_t          *ctx, *old_ctx;
+    ngx_http_post_subrequest_t  *psr;
+
+    ngx_http_lua_post_subrequest_data_t      *psr_data;
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_lua_module);
+
+    if (ctx == NULL
+        && (r->filter_finalize || r->uri_changes <= NGX_HTTP_MAX_URI_CHANGES))
+    {
+        psr = r->post_subrequest;
+        if (psr != NULL
+            && psr->handler == ngx_http_lua_post_subrequest
+            && psr->data != NULL)
+        {
+            psr_data = psr->data;
+            old_ctx = psr_data->ctx;
+
+            if (old_ctx != NULL && old_ctx->cleanup != NULL) {
+                if (redirected) {
+                    old_ctx->abandoned = 1;
+
+                } else if (r->filter_finalize) {
+                    old_ctx->filter_finalized = 1;
+                }
+
+                if (old_ctx->run_thread_depth == 0) {
+                    ngx_http_lua_request_cleanup(old_ctx, 0);
+                }
+            }
+
+        } else {
+            for (cln = r->pool->cleanup; cln; cln = cln->next) {
+                if (cln->handler == ngx_http_lua_request_cleanup_handler) {
+                    old_ctx = cln->data;
+
+                    if (old_ctx->request == r) {
+                        if (redirected) {
+                            old_ctx->abandoned = 1;
+
+                        } else if (r->filter_finalize) {
+                            old_ctx->filter_finalized = 1;
+                        }
+
+                        if (old_ctx->run_thread_depth == 0) {
+                            ngx_http_lua_request_cleanup(old_ctx, 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (ctx != NULL
+        && ctx->waiting_more_body
+        && r->err_status
+        && ctx->run_thread_depth == 0)
+    {
+        ctx->waiting_more_body = 0;
+        ngx_http_lua_request_cleanup(ctx, 0);
+    }
+}
+
+
+void
+ngx_http_lua_cleanup_abandoned_ctx(ngx_http_request_t *r)
+{
+    ngx_http_lua_do_cleanup_abandoned_ctx(r, 0);
+}
+
+
+void
+ngx_http_lua_attach_subreq_ctx(ngx_http_request_t *r, ngx_http_lua_ctx_t *ctx)
+{
+    ngx_http_lua_ctx_t          *old_ctx;
+    ngx_http_post_subrequest_t  *psr;
+
+    ngx_http_lua_post_subrequest_data_t      *psr_data;
+
+    psr = r->post_subrequest;
+    if (psr != NULL
+        && psr->handler == ngx_http_lua_post_subrequest
+        && psr->data != NULL)
+    {
+        psr_data = psr->data;
+        old_ctx = psr_data->ctx;
+
+        if (old_ctx != NULL && old_ctx != ctx) {
+            ctx->capture = old_ctx->capture;
+            ctx->index = old_ctx->index;
+            ctx->body = NULL;
+            ctx->last_body = &ctx->body;
+            psr_data->ctx = ctx;
+        }
+    }
+}
+
+
+ngx_int_t
+ngx_http_lua_redirect_cleanup_handler(ngx_http_request_t *r)
+{
+    if (r->internal) {
+        if (r->filter_finalize) {
+            r->filter_finalize = 0;
+        }
+
+        ngx_http_lua_do_cleanup_abandoned_ctx(r, 1);
+    }
+
+    return NGX_DECLINED;
+}
+
+
 void
 ngx_http_lua_request_cleanup(ngx_http_lua_ctx_t *ctx, int forcible)
 {
@@ -1126,6 +1346,46 @@ ngx_http_lua_request_cleanup(ngx_http_lua_ctx_t *ctx, int forcible)
  */
 ngx_int_t
 ngx_http_lua_run_thread(lua_State *L, ngx_http_request_t *r,
+    ngx_http_lua_ctx_t *ctx, volatile int nrets)
+{
+    ngx_int_t   rc;
+
+    ctx->run_thread_depth++;
+
+    rc = ngx_http_lua_do_run_thread(L, r, ctx, nrets);
+
+    ngx_http_lua_assert(ctx->run_thread_depth > 0);
+    ctx->run_thread_depth--;
+
+    if (ctx->run_thread_depth == 0) {
+        if (ctx->abandoned) {
+            ctx->posted_threads = NULL;
+            ngx_http_lua_request_cleanup(ctx, 0);
+            return NGX_DONE;
+        }
+
+        if (ctx->filter_finalized) {
+            ctx->posted_threads = NULL;
+            ngx_http_lua_request_cleanup(ctx, 0);
+
+            ngx_http_set_ctx(r, ctx->filter_ctx, ngx_http_lua_module);
+
+            r->filter_finalize = 0;
+
+            if ((rc == NGX_AGAIN || rc == NGX_ERROR)
+                && !r->connection->error)
+            {
+                return NGX_OK;
+            }
+        }
+    }
+
+    return rc;
+}
+
+
+static ngx_int_t
+ngx_http_lua_do_run_thread(lua_State *L, ngx_http_request_t *r,
     ngx_http_lua_ctx_t *ctx, volatile int nrets)
 {
     ngx_http_lua_co_ctx_t   *next_coctx, *parent_coctx, *orig_coctx;
@@ -1206,6 +1466,10 @@ ngx_http_lua_run_thread(lua_State *L, ngx_http_request_t *r,
             /* XXX: work-around to nginx regex subsystem */
             ngx_http_lua_pcre_malloc_done(old_pool);
 #endif
+
+            if (ctx->abandoned) {
+                return NGX_DONE;
+            }
 
 #if 0
             /* test the longjmp thing */
@@ -1619,10 +1883,6 @@ propagate_error:
 
                 /* being the entry thread aborted */
 
-                if (r->filter_finalize) {
-                    ngx_http_set_ctx(r, ctx, ngx_http_lua_module);
-                }
-
                 ngx_http_lua_request_cleanup(ctx, 0);
 
                 dd("headers sent? %d", r->header_sent || ctx->header_sent);
@@ -1683,10 +1943,6 @@ no_parent:
     lua_settop(L, 0);
 
     ctx->cur_co_ctx->co_status = NGX_HTTP_LUA_CO_DEAD;
-
-    if (r->filter_finalize) {
-        ngx_http_set_ctx(r, ctx, ngx_http_lua_module);
-    }
 
     ngx_http_lua_request_cleanup(ctx, 0);
 
@@ -2354,11 +2610,11 @@ ngx_http_lua_handle_exec(lua_State *L, ngx_http_request_t *r,
 
     ctx->cur_co_ctx->co_status = NGX_HTTP_LUA_CO_DEAD;
 
-    if (r->filter_finalize) {
-        ngx_http_set_ctx(r, ctx, ngx_http_lua_module);
-    }
-
     ngx_http_lua_request_cleanup(ctx, 1 /* forcible */);
+
+    if (ctx->abandoned) {
+        return NGX_DONE;
+    }
 
     if (ctx->exec_uri.data[0] == '@') {
         if (ctx->exec_args.len > 0) {
@@ -2450,10 +2706,6 @@ ngx_http_lua_handle_exit(lua_State *L, ngx_http_request_t *r,
     ngx_http_lua_probe_coroutine_done(r, ctx->cur_co_ctx->co, 1);
 
     ctx->cur_co_ctx->co_status = NGX_HTTP_LUA_CO_DEAD;
-
-    if (r->filter_finalize) {
-        ngx_http_set_ctx(r, ctx, ngx_http_lua_module);
-    }
 
     ngx_http_lua_request_cleanup(ctx, 0);
 
@@ -2807,6 +3059,11 @@ static ngx_int_t
 ngx_http_lua_handle_rewrite_jump(lua_State *L, ngx_http_request_t *r,
     ngx_http_lua_ctx_t *ctx)
 {
+    ngx_http_lua_vm_state_t  *vm_state;
+    unsigned                  run_thread_depth;
+    uint16_t                  index;
+    unsigned                  capture;
+
     ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "lua thread aborting request with URI rewrite jump: "
                    "\"%V?%V\"", &r->uri, &r->args);
@@ -2817,12 +3074,28 @@ ngx_http_lua_handle_rewrite_jump(lua_State *L, ngx_http_request_t *r,
 
     ctx->cur_co_ctx->co_status = NGX_HTTP_LUA_CO_DEAD;
 
-    if (r->filter_finalize) {
-        ngx_http_set_ctx(r, ctx, ngx_http_lua_module);
+    ngx_http_lua_request_cleanup(ctx, 1 /* forcible */);
+
+    if (ctx->abandoned) {
+        return NGX_DONE;
     }
 
-    ngx_http_lua_request_cleanup(ctx, 1 /* forcible */);
+    vm_state = ctx->vm_state;
+    run_thread_depth = ctx->run_thread_depth;
+    capture = ctx->capture;
+    index = ctx->index;
+
     ngx_http_lua_init_ctx(r, ctx);
+
+    ctx->vm_state = vm_state;
+    ctx->run_thread_depth = run_thread_depth;
+
+    if (capture) {
+        ctx->capture = 1;
+        ctx->index = index;
+        ctx->body = NULL;
+        ctx->last_body = &ctx->body;
+    }
 
     return NGX_OK;
 }
@@ -3353,15 +3626,19 @@ ngx_http_lua_finalize_threads(ngx_http_request_t *r,
 
 #if 1
     coctx = ctx->on_abort_co_ctx;
-    if (coctx && coctx->co_ref != LUA_NOREF) {
-        if (coctx->co_status != NGX_HTTP_LUA_CO_SUSPENDED) {
-            /* the on_abort thread contributes to the coctx->uthreads
-             * counter only when it actually starts running */
-            ngx_http_lua_cleanup_pending_operation(coctx);
-            ctx->uthreads--;
+    if (coctx) {
+        if (coctx->co_ref != LUA_NOREF) {
+            if (coctx->co_status != NGX_HTTP_LUA_CO_SUSPENDED) {
+                /* the on_abort thread contributes to the coctx->uthreads
+                 * counter only when it actually starts running */
+                ngx_http_lua_cleanup_pending_operation(coctx);
+                ctx->uthreads--;
+            }
+
+            ngx_http_lua_del_thread(r, L, ctx, coctx);
         }
 
-        ngx_http_lua_del_thread(r, L, ctx, coctx);
+        coctx->co_status = NGX_HTTP_LUA_CO_DEAD;
         ctx->on_abort_co_ctx = NULL;
     }
 #endif
@@ -3396,6 +3673,8 @@ ngx_http_lua_finalize_threads(ngx_http_request_t *r,
 
                 ctx->uthreads--;
             }
+
+            coctx->co_status = NGX_HTTP_LUA_CO_DEAD;
         }
 
         ctx->user_co_ctx = NULL;
@@ -3405,11 +3684,14 @@ ngx_http_lua_finalize_threads(ngx_http_request_t *r,
 
     coctx = &ctx->entry_co_ctx;
 
+    ngx_http_lua_cleanup_pending_operation(coctx);
+
     ref = coctx->co_ref;
     if (ref != LUA_NOREF) {
-        ngx_http_lua_cleanup_pending_operation(coctx);
         ngx_http_lua_del_thread(r, L, ctx, coctx);
     }
+
+    coctx->co_status = NGX_HTTP_LUA_CO_DEAD;
 }
 
 

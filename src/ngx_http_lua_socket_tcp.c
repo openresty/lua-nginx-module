@@ -4768,6 +4768,10 @@ ngx_http_lua_socket_closed_handler(ngx_event_t *ev)
 
     log_ctx->current_request = r;
     ctx = ngx_http_get_module_ctx(r, ngx_http_lua_module);
+    if (ctx == NULL || coctx->co_status == NGX_HTTP_LUA_CO_DEAD) {
+        return;
+    }
+
     ctx->cur_co_ctx = coctx;
     ctx->resume_handler = ngx_http_lua_socket_closed_resume;
     r->write_event_handler(r);
@@ -6490,6 +6494,10 @@ ngx_http_lua_socket_tcp_restore_pattern(ngx_http_request_t *r,
 
     } else {
         ctx = ngx_http_get_module_ctx(r, ngx_http_lua_module);
+        if (ctx == NULL) {
+            return NGX_ERROR;
+        }
+
         size = ngx_buf_size(b);
         cl = ngx_http_lua_chain_get_free_buf(r->connection->log, r->pool,
                                              &ctx->free_recv_bufs,
@@ -6616,6 +6624,9 @@ ngx_http_lua_socket_add_input_buffer(ngx_http_request_t *r,
     ngx_http_lua_ctx_t      *ctx;
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_lua_module);
+    if (ctx == NULL) {
+        return NGX_ERROR;
+    }
 
     cl = ngx_http_lua_chain_get_free_buf(r->connection->log, r->pool,
                                          &ctx->free_recv_bufs,
@@ -6682,6 +6693,9 @@ static ngx_int_t ngx_http_lua_socket_insert_buffer(ngx_http_request_t *r,
     }
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_lua_module);
+    if (ctx == NULL) {
+        return NGX_ERROR;
+    }
 
     new_cl = ngx_http_lua_chain_get_free_buf(r->connection->log, r->pool,
                                              &ctx->free_recv_bufs,
