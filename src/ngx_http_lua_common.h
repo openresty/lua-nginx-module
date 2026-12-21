@@ -204,6 +204,11 @@ typedef struct ngx_http_lua_posted_thread_s  ngx_http_lua_posted_thread_t;
 typedef struct ngx_http_lua_balancer_peer_data_s
     ngx_http_lua_balancer_peer_data_t;
 
+#if (NGX_HTTP_SSL)
+typedef struct ngx_http_lua_balancer_ssl_cache_s
+    ngx_http_lua_balancer_ssl_cache_t;
+#endif
+
 typedef ngx_int_t (*ngx_http_lua_main_conf_handler_pt)(ngx_log_t *log,
     ngx_http_lua_main_conf_t *lmcf, lua_State *L);
 
@@ -398,6 +403,10 @@ struct ngx_http_lua_srv_conf_s {
         u_char                              *src_key;
         u_char                              *chunkname;
         int                                  src_ref;
+#if (NGX_HTTP_SSL)
+        ngx_uint_t                           ssl_session_cache_size;
+        ngx_http_lua_balancer_ssl_cache_t   *ssl_sessions;
+#endif
     } balancer;
 };
 
