@@ -276,6 +276,11 @@ jobs:
           export PATH=$PWD/work/nginx/sbin:$PWD/openresty-devel-utils:/opt/curl/bin:$PATH
           export NGX_BUILD_CC=$CC
           export NGX_BUILD_ASAN="${{ matrix.ASAN }}"
+          keepalive_nginx_ver="${{ matrix.NGINX_VERSION }}"
+          if [ "$(util/ver-ge "$keepalive_nginx_ver" 1.29.7)" = "Y" ]; then
+            keepalive_core_patch="$PWD/../openresty/patches/nginx/$keepalive_nginx_ver/nginx-$keepalive_nginx_ver-upstream_keepalive_opt_out.patch"
+            export NGX_BUILD_EXTRA_PATCHES="$keepalive_core_patch${NGX_BUILD_EXTRA_PATCHES:+:$NGX_BUILD_EXTRA_PATCHES}"
+          fi
           if [ "${{ matrix.ASAN }}" != "1" ]; then
             sh util/build-without-ssl.sh ${{ matrix.NGINX_VERSION }} > build.log 2>&1 || (cat build.log && exit 1)
             sh util/build-with-dd.sh     ${{ matrix.NGINX_VERSION }} > build.log 2>&1 || (cat build.log && exit 1)
