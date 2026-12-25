@@ -284,7 +284,7 @@ n = 9
 --- request
 GET /test
 --- response_body
-n = 22
+n = 23
 --- no_error_log
 [error]
 
@@ -460,7 +460,7 @@ worker: 5
 --- request
 GET /test
 --- response_body
-n = 20
+n = 21
 --- no_error_log
 [error]
 

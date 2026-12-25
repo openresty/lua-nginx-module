@@ -161,6 +161,9 @@ ngx_int_t ngx_http_lua_send_header_if_needed(ngx_http_request_t *r,
 ngx_int_t ngx_http_lua_send_chain_link(ngx_http_request_t *r,
     ngx_http_lua_ctx_t *ctx, ngx_chain_t *cl);
 
+ngx_int_t ngx_http_lua_finalize_non_content_output(ngx_http_request_t *r,
+    ngx_http_lua_ctx_t *ctx);
+
 void ngx_http_lua_discard_bufs(ngx_pool_t *pool, ngx_chain_t *in);
 
 ngx_int_t ngx_http_lua_add_copy_chain(ngx_http_request_t *r,
@@ -175,6 +178,13 @@ void ngx_http_lua_generic_phase_post_read(ngx_http_request_t *r);
 void ngx_http_lua_request_cleanup(ngx_http_lua_ctx_t *ctx, int forcible);
 
 void ngx_http_lua_request_cleanup_handler(void *data);
+
+void ngx_http_lua_cleanup_abandoned_ctx(ngx_http_request_t *r);
+
+void ngx_http_lua_attach_subreq_ctx(ngx_http_request_t *r,
+    ngx_http_lua_ctx_t *ctx);
+
+ngx_int_t ngx_http_lua_redirect_cleanup_handler(ngx_http_request_t *r);
 
 ngx_int_t ngx_http_lua_run_thread(lua_State *L, ngx_http_request_t *r,
     ngx_http_lua_ctx_t *ctx, volatile int nret);
@@ -227,6 +237,11 @@ ngx_int_t ngx_http_lua_post_thread(ngx_http_request_t *r,
 void ngx_http_lua_del_thread(ngx_http_request_t *r, lua_State *L,
     ngx_http_lua_ctx_t *ctx, ngx_http_lua_co_ctx_t *coctx);
 
+ngx_int_t ngx_http_lua_set_read_handler(ngx_http_request_t *r);
+ngx_int_t ngx_http_lua_mark_pipelined_request(ngx_http_request_t *r);
+ngx_int_t ngx_http_lua_init_pipe_variable(ngx_conf_t *cf);
+void ngx_http_lua_cancel_req_socket(ngx_http_request_t *r, unsigned raw);
+void ngx_http_lua_stop_canceled_socket(ngx_http_request_t *r);
 void ngx_http_lua_rd_check_broken_connection(ngx_http_request_t *r);
 
 ngx_int_t ngx_http_lua_test_expect(ngx_http_request_t *r);
@@ -307,6 +322,10 @@ ngx_http_lua_create_ctx(ngx_http_request_t *r)
 
     ngx_http_lua_init_ctx(r, ctx);
     ngx_http_set_ctx(r, ctx, ngx_http_lua_module);
+
+    if (r != r->main) {
+        ngx_http_lua_attach_subreq_ctx(r, ctx);
+    }
 
     llcf = ngx_http_get_module_loc_conf(r, ngx_http_lua_module);
     if (!llcf->enable_code_cache && r->connection->fd != (ngx_socket_t) -1) {
@@ -487,16 +506,28 @@ ngx_http_lua_cleanup_pending_operation(ngx_http_lua_co_ctx_t *coctx)
 
 
 static ngx_inline ngx_chain_t *
-ngx_http_lua_get_flush_chain(ngx_http_request_t *r, ngx_http_lua_ctx_t *ctx)
+ngx_http_lua_get_flush_chain(ngx_http_request_t *r)
 {
     ngx_chain_t  *cl;
 
-    cl = ngx_http_lua_chain_get_free_buf(r->connection->log, r->pool,
-                                         &ctx->free_bufs, 0);
+    /*
+     * The flush buf is deliberately NOT taken from ctx->free_bufs and
+     * deliberately carries no tag. It is size 0 and ngx_buf_special(), so the
+     * write filter keeps it queued. If tagged, ngx_chain_update_chains() would
+     * return it to ctx->free_bufs, and reusing it from there memzeros the
+     * flush flag away, resulting in "zero size buf in writer t:1 r:0 f:0".
+     */
+    cl = ngx_alloc_chain_link(r->pool);
     if (cl == NULL) {
         return NULL;
     }
 
+    cl->buf = ngx_calloc_buf(r->pool);
+    if (cl->buf == NULL) {
+        return NULL;
+    }
+
+    cl->next = NULL;
     cl->buf->flush = 1;
 
     return cl;

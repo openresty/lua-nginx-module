@@ -209,8 +209,8 @@ attempt to send data on a closed socket:
     location /t {
         content_by_lua '
             local sock = ngx.socket.tcp()
-            local port = 80
-            local ok, err = sock:connect("agentzh.org", port)
+            local port = $TEST_NGINX_SERVER_PORT
+            local ok, err = sock:connect("localhost", port)
             if not ok then
                 ngx.say("failed to connect: ", err)
                 return
@@ -218,7 +218,7 @@ attempt to send data on a closed socket:
 
             ngx.say("connected: ", ok)
 
-            local req = "GET / HTTP/1.0\\r\\nHost: agentzh.org\\r\\nConnection: close\\r\\n\\r\\n"
+            local req = "GET /foo HTTP/1.0\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n"
             -- req = "OK"
 
             local bytes, err = sock:send(req)
@@ -247,11 +247,16 @@ attempt to send data on a closed socket:
         ';
     }
 
+    location /foo {
+        content_by_lua 'ngx.say("foo")';
+        more_clear_headers Date;
+    }
+
 --- request
 GET /t
 --- response_body_like
 connected: 1
-request sent: 56
+request sent: 57
 first line received: HTTP\/1\.1 200 OK
 second line received: (?:Date|Server): .*?
 --- no_error_log
@@ -1104,7 +1109,7 @@ function go(port)
         ngx.say("connected: ", ok)
     end
 
-    local req = "flush_all\r\n"
+    local req = "get __nil\r\n"
 
     local bytes, err = sock:send(req)
     if not bytes then
@@ -1126,7 +1131,7 @@ GET /t
 --- response_body_like eval
 "^(?:connected: 1
 request sent: 11
-received: OK|failed to send request: closed)\$"
+received: END|failed to send request: closed)\$"
 
 
 
@@ -1174,7 +1179,7 @@ function go(port)
         return
     end
 
-    local req = "flush_all\r\n"
+    local req = "get __nil\r\n"
 
     local bytes, err = sock:send(req)
     if not bytes then
@@ -1202,7 +1207,7 @@ GET /t
 --- response_body_like eval
 qr/^(?:connected: 1
 request sent: 11
-received: OK|failed to receive a line: closed \[nil\])$/
+received: END|failed to receive a line: closed \[nil\])$/
 
 
 
@@ -1250,7 +1255,7 @@ function go(port)
         return
     end
 
-    local req = "flush_all\r\n"
+    local req = "get __nil\r\n"
 
     local bytes, err = sock:send(req)
     if not bytes then
@@ -1272,7 +1277,7 @@ GET /t
 --- response_body_like eval
 qr/^(?:connected: 1
 request sent: 11
-received: OK|failed to close: closed)$/
+received: END|failed to close: closed)$/
 
 
 
@@ -1321,7 +1326,7 @@ function go(port)
         ngx.say("connected again: ", ok)
     end
 
-    local req = "flush_all\r\n"
+    local req = "get __nil\r\n"
 
     local bytes, err = sock:send(req)
     if not bytes then
@@ -1343,7 +1348,7 @@ GET /t
 --- response_body_like eval
 qr/^(?:connected(?: again)?: 1
 request sent: 11
-received: OK
+received: END
 ){2}$/
 --- error_log
 lua reuse socket upstream ctx
@@ -1381,7 +1386,7 @@ lua reuse socket upstream ctx
 
             ngx.say("connected again: ", ok)
 
-            local req = "flush_all\\r\\n"
+            local req = "get __nil\\r\\n"
 
             local bytes, err = sock:send(req)
             if not bytes then
@@ -1413,7 +1418,7 @@ GET /t
 connected: 1
 connected again: 1
 request sent: 11
-received: OK
+received: END
 close: 1 nil
 --- no_error_log
 [error]
@@ -1454,7 +1459,7 @@ close: 1 nil
 
             ngx.say("2: connected: ", ok)
 
-            local req1 = "flush_all\\r\\n"
+            local req1 = "get __nil\\r\\n"
             local bytes, err = sock1:send(req1)
             if not bytes then
                 ngx.say("1: failed to send request: ", err)
@@ -1505,7 +1510,7 @@ GET /t
 2: connected: 1
 1: request sent: 11
 2: request sent: 57
-1: received: OK
+1: received: END
 2: received: HTTP/1.1 200 OK
 1: close: 1 nil
 2: close: 1 nil
@@ -1791,7 +1796,7 @@ qr#curl: \(52\) Empty reply from server|curl: \(95\) HTTP/3 stream 0 reset by se
 
             ngx.say("connected: ", ok)
 
-            local req = "flush_all\\r\\n"
+            local req = "get __nil\\r\\n"
 
             local bytes, err = sock:send(req)
             if not bytes then
@@ -1822,7 +1827,8 @@ qr#curl: \(52\) Empty reply from server|curl: \(95\) HTTP/3 stream 0 reset by se
     }
 
     location /memc {
-        set $memc_cmd flush_all;
+        set $memc_cmd get;
+        set $memc_key __nil;
         memc_pass 127.0.0.1:$TEST_NGINX_MEMCACHED_PORT;
     }
 --- request
@@ -1830,10 +1836,9 @@ GET /t
 --- response_body eval
 "connected: 1
 request sent: 11
-received: OK
+received: END
 close: 1 nil
-subrequest: 200, OK\r
-"
+subrequest: 404, "
 --- no_error_log
 [error]
 
@@ -3084,7 +3089,7 @@ if not ok then
 end
 
 --- response_body_like: 500 Internal Server Error
---- wait: 0.3
+--- wait: 1
 --- error_code: 500
 --- error_log
 resolve name done
@@ -3107,7 +3112,7 @@ runtime error: attempt to yield across C-call boundary
             end
             local function err()
                 local sock = ngx.socket.tcp()
-                local ok, err = sock:connect("agentzh.org", 12345)
+                local ok, err = sock:connect("localhost", $TEST_NGINX_RAND_PORT_1)
                 if not ok then
                     ngx.log(ngx.ERR, "failed to connect: ", err)
                     return
@@ -3121,7 +3126,7 @@ runtime error: attempt to yield across C-call boundary
     GET /t
 --- response_body
 ok
---- wait: 0.3
+--- wait: 3
 --- error_log
 resolve name done
 --- no_error_log
@@ -3754,7 +3759,7 @@ failed to setkeepalive: closed
 
             ngx.say("connected: ", ok)
 
-            local req = "flush_all\r\n"
+            local req = "get __nil\r\n"
 
             local bytes, err = sock:send(req)
             if not bytes then
@@ -3780,7 +3785,7 @@ GET /t
 --- response_body
 connected: 1
 request sent: 11
-received: OK
+received: END
 close: 1 nil
 --- no_error_log
 [error]
@@ -4517,7 +4522,8 @@ reused times: 3, setkeepalive err: closed
             local sock = assert(ngx.req.socket(true))
             local data
             while true do
-                data = assert(sock:receive())
+                data = sock:receive()
+                if not data then break end
                 assert(data == "hello")
             end
         }

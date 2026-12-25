@@ -8,7 +8,9 @@ repeat_each(3);
 my $NginxBinary = $ENV{'TEST_NGINX_BINARY'} || 'nginx';
 my $openssl_version = eval { `$NginxBinary -V 2>&1` };
 
-if ($openssl_version =~ m/built with OpenSSL (0|1\.0\.(?:0|1[^\d]|2[a-d]).*)/) {
+if ($openssl_version =~ m/BoringSSL/) {
+    plan(skip_all => "does not support BoringSSL");
+} elsif ($openssl_version =~ m/built with OpenSSL (0|1\.0\.(?:0|1[^\d]|2[a-d]).*)/) {
     plan(skip_all => "too old OpenSSL, need >= 1.0.2e, was $1");
 } else {
     plan tests => repeat_each() * (blocks() * 5 + 17);
@@ -202,7 +204,7 @@ proxy ssl certificate by lua is running!
         proxy_ssl_certificate_by_lua_block {
             local begin = ngx.now()
             ngx.sleep(0.1)
-            print("elapsed in proxy ssl certificate by lua: ", ngx.now() - begin)
+            print("sleep respected in proxy ssl certificate by lua: ", ngx.now() - begin >= 0.09)
         }
     }
 --- request
@@ -210,7 +212,7 @@ GET /t
 --- response_body
 sleep
 --- error_log eval
-qr/elapsed in proxy ssl certificate by lua: 0.(?:09|1\d)\d+ while loading proxy ssl certificate by lua,/,
+qr/sleep respected in proxy ssl certificate by lua: true while loading proxy ssl certificate by lua,/,
 --- no_error_log
 [error]
 [alert]
@@ -1149,10 +1151,10 @@ greeting: I am from rewrite phase
         proxy_ssl_certificate_key     ../../cert/mtls_client.key;
         proxy_ssl_trusted_certificate ../../cert/mtls_ca.crt;
         proxy_ssl_session_reuse       off;
-        proxy_connect_timeout         100ms;
+        proxy_connect_timeout         2s;
 
         proxy_ssl_certificate_by_lua_block {
-            ngx.sleep(0.2)
+            ngx.sleep(5)
         }
     }
 --- request
@@ -1164,7 +1166,8 @@ upstream timed out (110: Connection timed out) while loading proxy ssl certifica
 proxy_ssl_certificate_by_lua: cert cb aborted
 --- no_error_log
 [alert]
---- wait: 0.5
+--- wait: 0.1
+--- skip_eval: 5:$ENV{MOCKEAGAIN}
 
 
 

@@ -292,6 +292,15 @@ ngx_http_lua_ssl_sess_fetch_handler(ngx_ssl_conn_t *ssl_conn,
         }
 
         cctx->ctx_ref = LUA_NOREF;
+
+        dd("setting cctx = %p", cctx);
+
+        if (SSL_set_ex_data(c->ssl->connection,
+                            ngx_http_lua_ssl_ctx_index, cctx) == 0)
+        {
+            ngx_ssl_error(NGX_LOG_ALERT, c->log, 0, "SSL_set_ex_data() failed");
+            goto failed;
+        }
     }
 
     cctx->exit_code = 1;  /* successful by default */
@@ -301,15 +310,6 @@ ngx_http_lua_ssl_sess_fetch_handler(ngx_ssl_conn_t *ssl_conn,
     cctx->session_id.len = len;
     cctx->entered_sess_fetch_handler = 1;
     cctx->done = 0;
-
-    dd("setting cctx = %p", cctx);
-
-    if (SSL_set_ex_data(c->ssl->connection, ngx_http_lua_ssl_ctx_index, cctx)
-        == 0)
-    {
-        ngx_ssl_error(NGX_LOG_ALERT, c->log, 0, "SSL_set_ex_data() failed");
-        goto failed;
-    }
 
     lscf = ngx_http_get_module_srv_conf(r, ngx_http_lua_module);
 
@@ -573,21 +573,23 @@ ngx_http_lua_ffi_ssl_set_serialized_session(ngx_http_request_t *r,
     u_char                          *p;
     u_char                           buf[NGX_SSL_MAX_SESSION_SIZE];
     ngx_ssl_conn_t                  *ssl_conn;
-    ngx_connection_t                *c;
     ngx_ssl_session_t               *session = NULL;
     ngx_ssl_session_t               *old_session;
     ngx_http_lua_ssl_ctx_t          *cctx;
 
-    c = r->connection;
-
-    if (c == NULL || c->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
 
-    ssl_conn = c->ssl->connection;
+    ssl_conn = r->connection->ssl->connection;
     if (ssl_conn == NULL) {
         *err = "bad ssl conn";
+        return NGX_ERROR;
+    }
+
+    if (len <= 0 || (size_t) len > sizeof(buf)) {
+        *err = "invalid session length";
         return NGX_ERROR;
     }
 
@@ -600,8 +602,9 @@ ngx_http_lua_ffi_ssl_set_serialized_session(ngx_http_request_t *r,
         return NGX_ERROR;
     }
 
-    cctx = ngx_http_lua_ssl_get_ctx(c->ssl->connection);
+    cctx = ngx_http_lua_ssl_get_ctx(ssl_conn);
     if (cctx == NULL) {
+        ngx_ssl_free_session(session);
         *err = "bad lua context";
         return NGX_ERROR;
     }

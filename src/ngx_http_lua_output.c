@@ -153,6 +153,10 @@ ngx_http_lua_ngx_echo(lua_State *L, unsigned newline)
 
     if (size == 0) {
         rc = ngx_http_lua_send_header_if_needed(r, ctx);
+        if (ctx->abandoned) {
+            return lua_yield(L, 0);
+        }
+
         if (rc == NGX_ERROR || rc > NGX_OK) {
             lua_pushnil(L);
             lua_pushliteral(L, "nginx output filter error");
@@ -239,6 +243,9 @@ ngx_http_lua_ngx_echo(lua_State *L, unsigned newline)
                    newline ? "lua say response" : "lua print response");
 
     rc = ngx_http_lua_send_chain_link(r, ctx, cl);
+    if (ctx->abandoned) {
+        return lua_yield(L, 0);
+    }
 
     if (rc == NGX_ERROR || rc >= NGX_HTTP_SPECIAL_RESPONSE) {
         lua_pushnil(L);
@@ -548,12 +555,15 @@ ngx_http_lua_ngx_flush(lua_State *L)
     }
 #endif
 
-    cl = ngx_http_lua_get_flush_chain(r, ctx);
+    cl = ngx_http_lua_get_flush_chain(r);
     if (cl == NULL) {
         return luaL_error(L, "no memory");
     }
 
     rc = ngx_http_lua_send_chain_link(r, ctx, cl);
+    if (ctx->abandoned) {
+        return lua_yield(L, 0);
+    }
 
     dd("send chain: %d", (int) rc);
 
@@ -666,6 +676,9 @@ ngx_http_lua_ngx_eof(lua_State *L)
                    "lua send eof");
 
     rc = ngx_http_lua_send_chain_link(r, ctx, NULL /* indicate last_buf */);
+    if (ctx->abandoned) {
+        return lua_yield(L, 0);
+    }
 
     dd("send chain: %d", (int) rc);
 
@@ -730,6 +743,10 @@ ngx_http_lua_ngx_send_headers(lua_State *L)
                    "lua send headers");
 
     rc = ngx_http_lua_send_header_if_needed(r, ctx);
+    if (ctx->abandoned) {
+        return lua_yield(L, 0);
+    }
+
     if (rc == NGX_ERROR || rc > NGX_OK) {
         lua_pushnil(L);
         lua_pushliteral(L, "nginx output filter error");

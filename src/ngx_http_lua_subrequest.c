@@ -80,6 +80,10 @@ static ngx_int_t ngx_http_post_request_to_head(ngx_http_request_t *r);
 static ngx_int_t ngx_http_lua_copy_in_file_request_body(ngx_http_request_t *r);
 static ngx_int_t ngx_http_lua_copy_request_headers(ngx_http_request_t *sr,
     ngx_http_request_t *pr, int pr_not_chunked, ngx_array_t *extra_headers);
+#ifndef NGX_HTTP_SUBREQUEST_BACKGROUND
+static void ngx_http_lua_orphaned_subreq_done(ngx_http_request_t *r);
+static ngx_int_t ngx_http_lua_finalize_orphaned_subreq(ngx_http_request_t *r);
+#endif
 
 
 enum {
@@ -599,6 +603,7 @@ ngx_http_lua_ngx_location_capture_multi(lua_State *L)
 
         psr_data->ctx = sr_ctx;
         psr_data->pr_co_ctx = coctx;
+        psr_data->pr_ctx = ctx;
 
         psr->handler = ngx_http_lua_post_subrequest;
         psr->data = psr_data;
@@ -608,6 +613,10 @@ ngx_http_lua_ngx_location_capture_multi(lua_State *L)
         if (rc != NGX_OK) {
             return luaL_error(L, "failed to issue subrequest: %d", (int) rc);
         }
+
+ #if (NGX_HTTP_OPENRESTY_LUA_SUBREQUEST)
+        sr->lua_subrequest = 1;
+ #endif
 
         ngx_http_lua_init_ctx(sr, sr_ctx);
 
@@ -980,9 +989,19 @@ ngx_http_lua_post_subrequest(ngx_http_request_t *r, void *data, ngx_int_t rc)
     ctx = psr_data->ctx;
 
     if (ctx->run_post_subrequest) {
+#ifdef NGX_HTTP_SUBREQUEST_BACKGROUND
+        if (!r->background && r != r->connection->data) {
+            r->connection->data = r;
+        }
+#else
+        if (ctx->orphaned_subreq) {
+            return ngx_http_lua_finalize_orphaned_subreq(r);
+        }
+
         if (r != r->connection->data) {
             r->connection->data = r;
         }
+#endif
 
         return NGX_OK;
     }
@@ -996,11 +1015,22 @@ ngx_http_lua_post_subrequest(ngx_http_request_t *r, void *data, ngx_int_t rc)
     pr = r->parent;
 
     pr_ctx = ngx_http_get_module_ctx(pr, ngx_http_lua_module);
-    if (pr_ctx == NULL) {
-        return NGX_ERROR;
-    }
 
     pr_coctx = psr_data->pr_co_ctx;
+
+    if (pr_ctx != psr_data->pr_ctx
+        || pr_coctx->co_status == NGX_HTTP_LUA_CO_DEAD)
+    {
+        ctx->orphaned_subreq = 1;
+
+#ifdef NGX_HTTP_SUBREQUEST_BACKGROUND
+        r->background = 1;
+        return NGX_OK;
+#else
+        return ngx_http_lua_finalize_orphaned_subreq(r);
+#endif
+    }
+
     pr_coctx->pending_subreqs--;
 
     if (pr_coctx->pending_subreqs == 0) {
@@ -1145,6 +1175,48 @@ ngx_http_lua_post_subrequest(ngx_http_request_t *r, void *data, ngx_int_t rc)
 
     return rc;
 }
+
+
+#ifndef NGX_HTTP_SUBREQUEST_BACKGROUND
+static void
+ngx_http_lua_orphaned_subreq_done(ngx_http_request_t *r)
+{
+    r->write_event_handler = ngx_http_request_empty_handler;
+    ngx_http_finalize_request(r, NGX_DONE);
+}
+
+
+static ngx_int_t
+ngx_http_lua_finalize_orphaned_subreq(ngx_http_request_t *r)
+{
+    ngx_connection_t            *c;
+    ngx_http_request_t          *pr;
+
+    if (r->buffered || r->postponed) {
+        return NGX_OK;
+    }
+
+    c = r->connection;
+    pr = r->parent;
+
+    if (c->data == pr || c->data == r) {
+        if (r->main->count == 1) {
+            r->main->count++;
+            pr->write_event_handler = ngx_http_lua_orphaned_subreq_done;
+        }
+
+        c->data = r;
+        return NGX_OK;
+    }
+
+    if (!r->done) {
+        r->done = 1;
+        r->main->count--;
+    }
+
+    return NGX_OK;
+}
+#endif
 
 
 static void

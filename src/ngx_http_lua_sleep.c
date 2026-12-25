@@ -105,6 +105,10 @@ ngx_http_lua_sleep_handler(ngx_event_t *ev)
 
     coctx = ev->data;
 
+    if (coctx->cleanup == NULL || coctx->co_status == NGX_HTTP_LUA_CO_DEAD) {
+        return;
+    }
+
     r = coctx->data;
     c = r->connection;
 

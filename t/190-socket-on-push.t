@@ -419,3 +419,44 @@ reused: 1
 [error]
 [alert]
 [crit]
+
+
+
+=== TEST 12: queued checkout releases the previous push callback
+--- config
+    location /t {
+        content_by_lua_block {
+            local t = require "socket-on-push"
+            local control = t.control()
+            local callbacks = setmetatable({}, { __mode = "v" })
+            callbacks[1] = function(data) return "OLD\r\n", true end
+            local holder = t.connect("queued", callbacks[1], 1)
+            local connected = false
+            local waiter = ngx.thread.spawn(function()
+                local sock = t.connect("queued", nil, 1)
+                connected = true
+                return sock
+            end)
+            assert(not connected, "connect must wait for the occupied slot")
+            assert(holder:setkeepalive(10000))
+            local ok, sock = ngx.thread.wait(waiter)
+            assert(ok, sock)
+            ngx.say("queued reused: ", sock:getreusedtimes())
+            collectgarbage()
+            collectgarbage()
+            ngx.say("old callback released: ", callbacks[1] == nil)
+            assert(sock:setkeepalive(10000))
+            assert(t.reuse("queued", control):close())
+            assert(control:close())
+        }
+    }
+--- request
+GET /t
+--- response_body
+queued reused: 1
+old callback released: true
+reused: 2
+--- no_error_log
+[error]
+[alert]
+[crit]

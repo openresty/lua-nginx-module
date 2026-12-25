@@ -196,6 +196,7 @@ ngx_http_lua_ssl_cert_handler(ngx_ssl_conn_t *ssl_conn, void *data)
 {
     lua_State                       *L;
     ngx_int_t                        rc;
+    ngx_uint_t                       reusable;
     ngx_connection_t                *c, *fc;
     ngx_http_request_t              *r = NULL;
     ngx_pool_cleanup_t              *cln;
@@ -234,6 +235,21 @@ ngx_http_lua_ssl_cert_handler(ngx_ssl_conn_t *ssl_conn, void *data)
 #if (nginx_version < 1017009)
     ngx_reusable_connection(c, 0);
 #endif
+
+    /*
+     * A QUIC connection stays reusable during its handshake.  Once
+     * worker_connections run low, ngx_get_connection() for the fake
+     * connection below, or for a cosocket in the Lua code, would drain
+     * this very connection: close and free it under the handler.  Keep
+     * it off the reusable queue for as long as the handler runs, yields
+     * included, as ngx_quic_create_stream() does around its own
+     * ngx_get_connection() call.
+     */
+    reusable = c->reusable;
+
+    if (reusable) {
+        ngx_reusable_connection(c, 0);
+    }
 
     hc = c->data;
 
@@ -277,22 +293,23 @@ ngx_http_lua_ssl_cert_handler(ngx_ssl_conn_t *ssl_conn, void *data)
         }
 
         cctx->ctx_ref = LUA_NOREF;
+
+        dd("setting cctx");
+
+        if (SSL_set_ex_data(c->ssl->connection,
+                            ngx_http_lua_ssl_ctx_index, cctx) == 0)
+        {
+            ngx_ssl_error(NGX_LOG_ALERT, c->log, 0, "SSL_set_ex_data() failed");
+            goto failed;
+        }
     }
 
     cctx->exit_code = 1;  /* successful by default */
     cctx->connection = c;
     cctx->request = r;
+    cctx->reusable = reusable;
     cctx->entered_cert_handler = 1;
     cctx->done = 0;
-
-    dd("setting cctx");
-
-    if (SSL_set_ex_data(c->ssl->connection, ngx_http_lua_ssl_ctx_index, cctx)
-        == 0)
-    {
-        ngx_ssl_error(NGX_LOG_ALERT, c->log, 0, "SSL_set_ex_data() failed");
-        goto failed;
-    }
 
     lscf = ngx_http_get_module_srv_conf(r, ngx_http_lua_module);
 
@@ -325,6 +342,11 @@ ngx_http_lua_ssl_cert_handler(ngx_ssl_conn_t *ssl_conn, void *data)
                        "cert cb exit code: %d", rc, cctx->exit_code);
 
         c->log->action = "SSL handshaking";
+
+        if (reusable) {
+            ngx_reusable_connection(c, 1);
+        }
+
         return cctx->exit_code;
     }
 
@@ -350,6 +372,8 @@ ngx_http_lua_ssl_cert_handler(ngx_ssl_conn_t *ssl_conn, void *data)
 
     *cctx->cleanup = ngx_http_lua_ssl_cert_aborted;
 
+    /* ngx_http_lua_ssl_cert_done() makes it reusable again */
+
     return -1;
 
 failed:
@@ -360,6 +384,10 @@ failed:
 
     if (fc) {
         ngx_http_lua_close_fake_connection(fc);
+    }
+
+    if (reusable) {
+        ngx_reusable_connection(c, 1);
     }
 
     return 0;
@@ -387,6 +415,10 @@ ngx_http_lua_ssl_cert_done(void *data)
     }
 
     c = cctx->connection;
+
+    if (cctx->reusable) {
+        ngx_reusable_connection(c, 1);
+    }
 
     c->log->action = "SSL handshaking";
 
@@ -572,7 +604,7 @@ ngx_http_lua_ffi_ssl_get_tls1_version(ngx_http_request_t *r, char **err)
 {
     ngx_ssl_conn_t    *ssl_conn;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -608,7 +640,7 @@ ngx_http_lua_ffi_ssl_clear_certs(ngx_http_request_t *r, char **err)
 
     ngx_ssl_conn_t    *ssl_conn;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -649,7 +681,7 @@ ngx_http_lua_ffi_ssl_set_der_certificate(ngx_http_request_t *r,
     X509              *x509 = NULL;
     ngx_ssl_conn_t    *ssl_conn;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -735,7 +767,7 @@ ngx_http_lua_ffi_ssl_set_der_private_key(ngx_http_request_t *r,
     EVP_PKEY          *pkey = NULL;
     ngx_ssl_conn_t    *ssl_conn;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -784,6 +816,152 @@ failed:
 }
 
 
+#if !(defined LIBRESSL_VERSION_NUMBER || defined OPENSSL_IS_BORINGSSL        \
+      || OPENSSL_VERSION_NUMBER < 0x30200000L)
+
+static ngx_int_t
+ngx_http_lua_ssl_compress_cert(ngx_ssl_conn_t *ssl_conn, SSL *tmp_conn,
+    int alg, char **err)
+{
+    size_t            len, orig_len;
+    unsigned char    *data = NULL;
+
+    len = SSL_get1_compressed_cert(tmp_conn, alg, &data, &orig_len);
+    if (len == 0) {
+        *err = "SSL_get1_compressed_cert() failed";
+        return NGX_ERROR;
+    }
+
+    if (SSL_set1_compressed_cert(ssl_conn, alg, data, len, orig_len) != 1) {
+        OPENSSL_free(data);
+        *err = "SSL_set1_compressed_cert() failed";
+        return NGX_ERROR;
+    }
+
+    OPENSSL_free(data);
+
+    return NGX_OK;
+}
+
+#endif
+
+
+int
+ngx_http_lua_ffi_ssl_compress_certs(ngx_http_request_t *r, int alg, char **err)
+{
+#if (defined LIBRESSL_VERSION_NUMBER || defined OPENSSL_IS_BORINGSSL         \
+     || OPENSSL_VERSION_NUMBER < 0x30200000L)
+
+    *err = "at least OpenSSL 3.2.0 required but found " OPENSSL_VERSION_TEXT;
+    return NGX_ERROR;
+
+#else
+
+    int                i, n;
+    X509              *x509;
+    SSL               *tmp_conn = NULL;
+    STACK_OF(X509)    *chain;
+    ngx_ssl_conn_t    *ssl_conn;
+
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
+        *err = "bad request";
+        return NGX_ERROR;
+    }
+
+    ssl_conn = r->connection->ssl->connection;
+    if (ssl_conn == NULL) {
+        *err = "bad ssl conn";
+        return NGX_ERROR;
+    }
+
+    /*
+     * alg 0 (TLSEXT_comp_cert_none) means "every algorithm enabled in the
+     * library", like the alg argument of SSL_CTX_compress_certs()
+     */
+
+    if (alg < TLSEXT_comp_cert_none || alg >= TLSEXT_comp_cert_limit) {
+        *err = "unknown certificate compression algorithm";
+        return NGX_ERROR;
+    }
+
+    x509 = SSL_get_certificate(ssl_conn);
+    if (x509 == NULL) {
+        *err = "no certificate set on this connection";
+        return NGX_ERROR;
+    }
+
+    /*
+     * OpenSSL pre-compresses certificates only on a connection that has not
+     * started its handshake yet: ssl_get_cert_to_compress() gives up unless
+     * SSL_in_before(), and ssl_certificate_by_lua* runs from the middle of a
+     * handshake. So compress on a throw-away connection holding the same
+     * chain, and hand the result to the live one with
+     * SSL_set1_compressed_cert(), which carries no such restriction.
+     */
+
+    tmp_conn = SSL_new(SSL_get_SSL_CTX(ssl_conn));
+    if (tmp_conn == NULL) {
+        *err = "SSL_new() failed";
+        goto failed;
+    }
+
+    if (SSL_use_certificate(tmp_conn, x509) != 1) {
+        *err = "SSL_use_certificate() failed";
+        goto failed;
+    }
+
+    if (SSL_get0_chain_certs(ssl_conn, &chain) != 1) {
+        *err = "SSL_get0_chain_certs() failed";
+        goto failed;
+    }
+
+    /* Also clear the inherited chain when the live connection has none. */
+
+    if (SSL_set1_chain(tmp_conn, chain) != 1) {
+        *err = "SSL_set1_chain() failed";
+        goto failed;
+    }
+
+    n = 0;
+
+    for (i = TLSEXT_comp_cert_none + 1; i < TLSEXT_comp_cert_limit; i++) {
+
+        if (alg != TLSEXT_comp_cert_none && i != alg) {
+            continue;
+        }
+
+        if (ngx_http_lua_ssl_compress_cert(ssl_conn, tmp_conn, i, err)
+            == NGX_OK)
+        {
+            n++;
+        }
+    }
+
+    if (n == 0) {
+        /* *err was set by the last attempt */
+        goto failed;
+    }
+
+    SSL_free(tmp_conn);
+
+    ERR_clear_error();
+
+    return NGX_OK;
+
+failed:
+
+    if (tmp_conn) {
+        SSL_free(tmp_conn);
+    }
+
+    ERR_clear_error();
+
+    return NGX_ERROR;
+
+#endif
+}
+
+
 int
 ngx_http_lua_ffi_ssl_raw_server_addr(ngx_http_request_t *r, char **addr,
     size_t *addrlen, int *addrtype, char **err)
@@ -798,7 +976,7 @@ ngx_http_lua_ffi_ssl_raw_server_addr(ngx_http_request_t *r, char **addr,
     struct sockaddr_in6  *sin6;
 #endif
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -933,7 +1111,7 @@ ngx_http_lua_ffi_ssl_server_name(ngx_http_request_t *r, char **name,
 {
     ngx_ssl_conn_t          *ssl_conn;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -971,7 +1149,7 @@ ngx_http_lua_ffi_ssl_server_port(ngx_http_request_t *r,
     ngx_ssl_conn_t          *ssl_conn;
     ngx_connection_t        *c;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -1011,7 +1189,7 @@ ngx_http_lua_ffi_ssl_raw_client_addr(ngx_http_request_t *r, char **addr,
     struct sockaddr_in6 *sin6;
 #endif
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -1448,7 +1626,7 @@ ngx_http_lua_ffi_set_cert(ngx_http_request_t *r,
     ngx_ssl_conn_t    *ssl_conn;
     STACK_OF(X509)    *chain = cdata;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -1514,7 +1692,7 @@ ngx_http_lua_ffi_set_priv_key(ngx_http_request_t *r,
     EVP_PKEY          *pkey = NULL;
     ngx_ssl_conn_t    *ssl_conn;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -1587,6 +1765,11 @@ ngx_http_lua_ffi_ssl_verify_client(ngx_http_request_t *r, void *client_certs,
     int                         i;
 #endif
 
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
+        *err = "bad request";
+        return NGX_ERROR;
+    }
+
     ctx = ngx_http_get_module_ctx(r, ngx_http_lua_module);
     if (ctx == NULL) {
         *err = "no request ctx found";
@@ -1595,11 +1778,6 @@ ngx_http_lua_ffi_ssl_verify_client(ngx_http_request_t *r, void *client_certs,
 
     if (!(ctx->context & NGX_HTTP_LUA_CONTEXT_SSL_CERT)) {
         *err = "API disabled in the current context";
-        return NGX_ERROR;
-    }
-
-    if (r->connection == NULL || r->connection->ssl == NULL) {
-        *err = "bad request";
         return NGX_ERROR;
     }
 
@@ -1676,6 +1854,9 @@ ngx_http_lua_ffi_ssl_verify_client(ngx_http_request_t *r, void *client_certs,
 
             /* clean subject name list, and set it for send to client */
             SSL_set_client_CA_list(ssl_conn, name_chain);
+
+            /* ssl_conn now owns name_chain; avoid freeing it on error paths */
+            name_chain = NULL;
         }
 
         if (trusted_chain != NULL) {
@@ -1714,10 +1895,28 @@ failed:
 }
 
 
+SSL_CTX *
+ngx_http_lua_ffi_get_req_ssl_ctx(ngx_http_request_t *r, const char **err)
+{
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
+        *err = "bad request";
+        return NULL;
+    }
+
+    if (r->connection->ssl->session_ctx == NULL) {
+        *err = "bad ssl context";
+        return NULL;
+    }
+
+    /* Keep the session context even if SNI selects a different SSL_CTX. */
+    return r->connection->ssl->session_ctx;
+}
+
+
 ngx_ssl_conn_t *
 ngx_http_lua_ffi_get_req_ssl_pointer(ngx_http_request_t *r, const char **err)
 {
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NULL;
     }
@@ -1737,7 +1936,7 @@ ngx_http_lua_ffi_ssl_client_random(ngx_http_request_t *r,
 {
     ngx_ssl_conn_t          *ssl_conn;
 
-    if (r->connection == NULL || r->connection->ssl == NULL) {
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
@@ -1749,6 +1948,56 @@ ngx_http_lua_ffi_ssl_client_random(ngx_http_request_t *r,
     }
 
     *outlen = SSL_get_client_random(ssl_conn, out, *outlen);
+
+    return NGX_OK;
+}
+
+
+int
+ngx_http_lua_ffi_ssl_server_random(ngx_http_request_t *r,
+    unsigned char *out, size_t *outlen, char **err)
+{
+    ngx_ssl_conn_t          *ssl_conn;
+
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
+        *err = "bad request";
+        return NGX_ERROR;
+    }
+
+    ssl_conn = r->connection->ssl->connection;
+    if (ssl_conn == NULL) {
+        *err = "bad ssl conn";
+        return NGX_ERROR;
+    }
+
+    *outlen = SSL_get_server_random(ssl_conn, out, *outlen);
+
+    return NGX_OK;
+}
+
+
+int
+ngx_http_lua_ffi_ssl_session_master_key(ngx_http_request_t *r,
+    unsigned char *out, size_t *outlen, char **err)
+{
+    ngx_ssl_conn_t          *ssl_conn;
+    SSL_SESSION             *sess;
+
+    if (r == NULL || r->connection == NULL || r->connection->ssl == NULL) {
+        *err = "bad request";
+        return NGX_ERROR;
+    }
+
+    ssl_conn = r->connection->ssl->connection;
+    if (ssl_conn == NULL) {
+        *err = "bad ssl conn";
+        return NGX_ERROR;
+    }
+
+    sess = SSL_get0_session(ssl_conn);
+
+
+    *outlen = SSL_SESSION_get_master_key(sess, out, *outlen);
 
     return NGX_OK;
 }

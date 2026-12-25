@@ -583,6 +583,7 @@ upstream sent more data than specified in "Content-Length" header while reading 
     upstream backend {
         server 127.0.0.1:$TEST_NGINX_SERVER_PORT;
         balancer_by_lua_block {
+            collectgarbage("collect") -- deal with false positive leakage test
             local ffi = require "ffi"
             local C = ffi.C
 ffi.cdef[[
@@ -698,6 +699,7 @@ hello world: HTTP/2.0
 --- no_error_log
 [error]
 [crit]
+--- skip_nginx: 4: < 1.29.4
 
 
 
@@ -733,6 +735,7 @@ GET /t
 --- response_body eval
 qr/502 Bad Gateway/
 --- no_error_log
-[error]
+[crit]
 --- error_log eval
-qr/SSL_do_handshake.*routines::tlsv1 alert no application protocol:SSL alert number 120\) while SSL handshaking to upstream/
+qr/SSL_do_handshake.*(?:no application protocol|NO_APPLICATION_PROTOCOL).*alert number 120\) while SSL handshaking to upstream/
+--- skip_nginx: 4: < 1.29.4

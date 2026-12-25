@@ -8,10 +8,19 @@ BEGIN {
     }
 }
 
+BEGIN {
+    # Injected initialization and per-line GC change the cache/ordering or
+    # performance contract asserted here. Keep ASan, use the normal GC policy.
+    delete $ENV{TEST_NGINX_INIT_BY_LUA} if $ENV{TEST_NGINX_GC_STRESS};
+}
+
 use Test::Nginx::Socket::Lua $SkipReason ? (skip_all => $SkipReason) : ();
 
 use Cwd qw(abs_path realpath);
 use File::Basename;
+use File::Temp ();
+use POSIX ();
+use Time::HiRes ();
 
 repeat_each(2);
 
@@ -22,7 +31,6 @@ plan tests => repeat_each() * (blocks() * 7 - 4);
 $ENV{TEST_NGINX_HTML_DIR} ||= html_dir();
 $ENV{TEST_NGINX_MEMCACHED_PORT} ||= 11211;
 $ENV{TEST_NGINX_RESOLVER} ||= '8.8.8.8';
-$ENV{TEST_NGINX_SERVER_SSL_PORT} ||= 12345;
 $ENV{TEST_NGINX_CERT_DIR} ||= dirname(realpath(abs_path(__FILE__)));
 $ENV{TEST_NGINX_OPENRESTY_ORG_IP} ||= resolve("openresty.org", $ENV{TEST_NGINX_RESOLVER});
 
@@ -63,15 +71,70 @@ sub resolve ($$) {
 our $DSTRootCertificate = read_file("t/cert/dst-ca.crt");
 our $EquifaxRootCertificate = read_file("t/cert/equifax.crt");
 our $TestCertificate = read_file("t/cert/test.crt");
+our $TestCertificate2 = read_file("t/cert/test2.crt");
 our $TestCertificateKey = read_file("t/cert/test.key");
-our $TestCRL = read_file("t/cert/test.crl");
+our $TestCRL = read_file("t/cert/test-crl.crl");
+our $TestCRLCertificate = read_file("t/cert/test-crl.crt");
+
+# The init_by_lua TLS backend must listen before nginx initialization.
+our $InitSocketDir = File::Temp::tempdir('ssl-init-XXXXXX', TMPDIR => 1,
+                                        CLEANUP => 1);
+our $InitSocketPath = "$InitSocketDir/backend.sock";
+$ENV{TEST_NGINX_SSL_INIT_SOCKET} = $InitSocketPath;
+our $VerifySocketPath = "$InitSocketDir/verify.sock";
+$ENV{TEST_NGINX_SSL_VERIFY_SOCKET} = $VerifySocketPath;
+our $VerifyRootCertificate = read_file("t/cert/mtls_ca.crt");
+my @backends;
+for my $args (
+    [$InitSocketPath, 't/cert/test.crt', 't/cert/test.key'],
+    [$VerifySocketPath, 't/cert/mtls_server.crt', 't/cert/mtls_server.key',
+     't/cert/mtls_ca.crt', 't/cert/mtls_ca.key'],
+) {
+    my $pid = fork();
+    defined $pid or die "cannot fork TLS fixture: $!";
+    if ($pid == 0) {
+        Test::More->builder->no_ending(1);
+        exec 'python3', 't/py/ssl_init_server.py', @$args
+             or POSIX::_exit(1);
+    }
+    push @backends, $pid;
+}
+add_cleanup_handler(sub {
+    local $?;
+    for my $pid (@backends) {
+        kill 'TERM', $pid;
+        waitpid $pid, 0;
+    }
+});
+for (1 .. 250) {
+    last if -S $InitSocketPath && -S $VerifySocketPath;
+    Time::HiRes::sleep(0.02);
+}
+-S $InitSocketPath && -S $VerifySocketPath
+    or die "TLS fixtures failed to listen";
+
+# Instrumented runs need more time for external TCP/TLS setup. Local negative
+# tests retain their own deadlines and deterministic certificate chain.
+if ($ENV{TEST_NGINX_USE_VALGRIND} || $ENV{TEST_NGINX_GC_STRESS}
+    || $ENV{MOCKEAGAIN})
+{
+    add_block_preprocessor(sub {
+        my $block = shift;
+        my $config = $block->config || '';
+        if ($config =~ /sock:connect\("(?:www\.google\.com|openresty\.org)"/) {
+            $config =~ s/sock:settimeout\(2000\)/sock:settimeout(10000)/g;
+            $block->set_value('config', $config);
+            my $limit = $block->timeout || 0;
+            $block->set_value('timeout', 15) if $limit < 15;
+        }
+    });
+}
 
 run_tests();
 
 __DATA__
 
-=== TEST 1: www.google.com
-access the public network is unstable, need a bigger timeout value.
+=== TEST 1: local TLS backend, no SNI or verify
 --- quic_max_idle_timeout: 3
 --- config
     server_tokens off;
@@ -95,7 +158,7 @@ access the public network is unstable, need a bigger timeout value.
             do
                 local sock = ngx.socket.tcp()
                 sock:settimeout(2000)
-                local ok, err = sock:connect("www.google.com", 443)
+                local ok, err = sock:connect("unix:$TEST_NGINX_SSL_INIT_SOCKET")
                 if not ok then
                     ngx.say("failed to connect: ", err)
                     return
@@ -111,7 +174,7 @@ access the public network is unstable, need a bigger timeout value.
 
                 ngx.say("ssl handshake: ", type(sess))
 
-                local req = "GET / HTTP/1.1\\r\\nHost: www.google.com\\r\\nConnection: close\\r\\n\\r\\n"
+                local req = "GET / HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n"
                 local bytes, err = sock:send(req)
                 if not bytes then
                     ngx.say("failed to send http request: ", err)
@@ -137,13 +200,12 @@ access the public network is unstable, need a bigger timeout value.
 
 --- request
 GET /t
---- response_body_like chop
-\Aconnected: 1
+--- response_body
+connected: 1
 ssl handshake: cdata
-sent http request: 59 bytes.
-received: HTTP/1.1 (?:200 OK|302 Found)
+sent http request: 54 bytes.
+received: HTTP/1.1 200 OK
 close: 1 nil
-\z
 --- grep_error_log eval: qr/lua ssl (?:set|save|free) session: [0-9A-F]+/
 --- grep_error_log_out eval
 qr/^lua ssl save session: ([0-9A-F]+)
@@ -161,7 +223,7 @@ SSL reused session
 === TEST 2: no SNI, no verify
 --- http_config
     server {
-        listen $TEST_NGINX_SERVER_SSL_PORT ssl;
+        listen $TEST_NGINX_RAND_PORT_1 ssl;
         server_name   test.com;
         ssl_certificate ../html/test.crt;
         ssl_certificate_key ../html/test.key;
@@ -179,7 +241,7 @@ SSL reused session
             do
                 local sock = ngx.socket.tcp()
                 sock:settimeout(2000)
-                local ok, err = sock:connect("127.0.0.1", $TEST_NGINX_SERVER_SSL_PORT)
+                local ok, err = sock:connect("127.0.0.1", $TEST_NGINX_RAND_PORT_1)
                 if not ok then
                     ngx.say("failed to connect: ", err)
                     return
@@ -326,11 +388,23 @@ SSL reused session
 
 
 === TEST 4: ssl session reuse
-access the public network is unstable, need a bigger timeout value.
---- quic_max_idle_timeout: 3
+--- http_config
+    server {
+        listen              $TEST_NGINX_RAND_PORT_1 ssl;
+        server_name         test.com;
+        ssl_certificate     $TEST_NGINX_CERT_DIR/cert/test.crt;
+        ssl_certificate_key $TEST_NGINX_CERT_DIR/cert/test.key;
+        ssl_protocols       TLSv1.2;
+        ssl_session_cache   shared:SSL:1m;
+
+        location / {
+            content_by_lua_block {
+                ngx.exit(200)
+            }
+        }
+    }
 --- config
     server_tokens off;
-    resolver $TEST_NGINX_RESOLVER ipv6=off;
     lua_ssl_protocols TLSv1.2;
     location /t {
         #set $port 5000;
@@ -344,7 +418,7 @@ access the public network is unstable, need a bigger timeout value.
 
             local session
             for i = 1, 2 do
-                local ok, err = sock:connect("agentzh.org", 443)
+                local ok, err = sock:connect("127.0.0.1", $TEST_NGINX_RAND_PORT_1)
                 if not ok then
                     ngx.say("failed to connect: ", err)
                     return
@@ -352,7 +426,7 @@ access the public network is unstable, need a bigger timeout value.
 
                 ngx.say("connected: ", ok)
 
-                session, err = sock:sslhandshake(session, "agentzh.org")
+                session, err = sock:sslhandshake(session, "test.com")
                 if not session then
                     ngx.say("failed to do SSL handshake: ", err)
                     return
@@ -360,7 +434,7 @@ access the public network is unstable, need a bigger timeout value.
 
                 ngx.say("ssl handshake: ", type(session))
 
-                local req = "GET / HTTP/1.1\\r\\nHost: agentzh.org\\r\\nConnection: close\\r\\n\\r\\n"
+                local req = "GET / HTTP/1.1\\r\\nHost: test.com\\r\\nConnection: close\\r\\n\\r\\n"
                 local bytes, err = sock:send(req)
                 if not bytes then
                     ngx.say("failed to send http request: ", err)
@@ -391,12 +465,12 @@ GET /t
 --- response_body
 connected: 1
 ssl handshake: cdata
-sent http request: 56 bytes.
+sent http request: 53 bytes.
 received: HTTP/1.1 200 OK
 close: 1 nil
 connected: 1
 ssl handshake: cdata
-sent http request: 56 bytes.
+sent http request: 53 bytes.
 received: HTTP/1.1 200 OK
 close: 1 nil
 
@@ -760,7 +834,7 @@ SSL reused session
             sock:settimeout(2000)
 
             do
-                local ok, err = sock:connect("openresty.org", 443)
+                local ok, err = sock:connect("unix:$TEST_NGINX_SSL_VERIFY_SOCKET")
                 if not ok then
                     ngx.say("failed to connect: ", err)
                     return
@@ -801,22 +875,21 @@ SSL reused session
 
 --- user_files eval
 ">>> trusted.crt
-$::DSTRootCertificate"
+$::VerifyRootCertificate"
 
 --- request
 GET /t
 --- response_body eval
 qr{connected: 1
-failed to do SSL handshake: (22: certificate chain too long|20: unable to get local issuer certificate|21: unable to verify the first certificate)
+failed to do SSL handshake: (22: certificate chain too long|(?:2|20): unable to get (?:local )?issuer certificate|21: unable to verify the first certificate)
 failed to send http request: closed
 }
-
 --- log_level: debug
 --- grep_error_log eval: qr/lua ssl (?:set|save|free) session: [0-9A-F]+/
 --- grep_error_log_out
 --- error_log eval
 ['lua ssl server name: "openresty.org"',
-qr/lua ssl certificate verify error: \((22: certificate chain too long|20: unable to get local issuer certificate|21: unable to verify the first certificate)\)/]
+qr/lua ssl certificate verify error: \((22: certificate chain too long|(?:2|20): unable to get (?:local )?issuer certificate|21: unable to verify the first certificate)\)/]
 --- no_error_log
 SSL reused session
 [alert]
@@ -840,7 +913,7 @@ SSL reused session
             sock:settimeout(2000)
 
             do
-                local ok, err = sock:connect("openresty.org", 443)
+                local ok, err = sock:connect("unix:$TEST_NGINX_SSL_VERIFY_SOCKET")
                 if not ok then
                     ngx.say("failed to connect: ", err)
                     return
@@ -881,13 +954,13 @@ SSL reused session
 
 --- user_files eval
 ">>> trusted.crt
-$::DSTRootCertificate"
+$::VerifyRootCertificate"
 
 --- request
 GET /t
 --- response_body eval
 qr/connected: 1
-failed to do SSL handshake: (22: certificate chain too long|20: unable to get local issuer certificate|21: unable to verify the first certificate)
+failed to do SSL handshake: (22: certificate chain too long|(?:2|20): unable to get (?:local )?issuer certificate|21: unable to verify the first certificate)
 failed to send http request: closed
 /
 
@@ -1977,7 +2050,7 @@ SSL reused session
     server {
         listen unix:$TEST_NGINX_HTML_DIR/nginx.sock ssl;
         server_name   test.com;
-        ssl_certificate ../html/test.crt;
+        ssl_certificate ../html/test-crl.crt;
         ssl_certificate_key ../html/test.key;
 
         server_tokens off;
@@ -1991,7 +2064,7 @@ SSL reused session
     server_tokens off;
     resolver $TEST_NGINX_RESOLVER ipv6=off;
     lua_ssl_crl ../html/test.crl;
-    lua_ssl_trusted_certificate ../html/test.crt;
+    lua_ssl_trusted_certificate ../html/test2.crt;
     lua_socket_log_errors off;
     location /t {
         #set $port 5000;
@@ -2062,8 +2135,10 @@ failed to send http request: closed\n";
 --- user_files eval
 ">>> test.key
 $::TestCertificateKey
->>> test.crt
-$::TestCertificate
+>>> test-crl.crt
+$::TestCRLCertificate
+>>> test2.crt
+$::TestCertificate2
 >>> test.crl
 $::TestCRL"
 
@@ -2951,7 +3026,7 @@ SSL reused session
 --- skip_openssl: 8: < 1.1.1
 --- http_config
     server {
-        listen              $TEST_NGINX_SERVER_SSL_PORT ssl;
+        listen              $TEST_NGINX_RAND_PORT_1 ssl;
         server_name         test.com;
         ssl_certificate     $TEST_NGINX_CERT_DIR/cert/test.crt;
         ssl_certificate_key $TEST_NGINX_CERT_DIR/cert/test.key;
@@ -2974,7 +3049,7 @@ SSL reused session
             sock:settimeout(2000)
 
             do
-                local ok, err = sock:connect("127.0.0.1", $TEST_NGINX_SERVER_SSL_PORT)
+                local ok, err = sock:connect("127.0.0.1", $TEST_NGINX_RAND_PORT_1)
                 if not ok then
                     ngx.say("failed to connect: ", err)
                     return
@@ -3017,8 +3092,21 @@ SSL reused session
                 end
 
                 local key_log = f:read("*a")
-                ngx.say(key_log)
                 f:close()
+
+                -- the log is appended to on each request, so keep the secrets
+                -- of the last handshake only, identified by its client random;
+                -- SSL libraries log them in different orders
+                local random = key_log:match("(%x+) %x+\n$")
+                local lines = {}
+                for line in key_log:gmatch("[^\n]+") do
+                    if line:find(" " .. random .. " ", 1, true) then
+                        lines[#lines + 1] = line
+                    end
+                end
+
+                table.sort(lines)
+                ngx.say(table.concat(lines, "\n"))
             end  -- do
             collectgarbage()
         }
@@ -3031,18 +3119,70 @@ ssl handshake: cdata
 sent http request: 53 bytes.
 received: HTTP/1.1 200 OK
 close: 1 nil
-SERVER_HANDSHAKE_TRAFFIC_SECRET [0-9a-z\s]+
-EXPORTER_SECRET [0-9a-z\s]+
-SERVER_TRAFFIC_SECRET_0 [0-9a-z\s]+
 CLIENT_HANDSHAKE_TRAFFIC_SECRET [0-9a-z\s]+
 CLIENT_TRAFFIC_SECRET_0 [0-9a-z\s]+
+EXPORTER_SECRET [0-9a-z\s]+
+SERVER_HANDSHAKE_TRAFFIC_SECRET [0-9a-z\s]+
+SERVER_TRAFFIC_SECRET_0 [0-9a-z\s]+
 
 --- log_level: debug
 --- error_log eval
 ['lua ssl server name: "test.com"',
-qr/SSL: TLSv1.3, cipher: "TLS_AES_256_GCM_SHA384 TLSv1.3/]
+qr/SSL: TLSv1\.3, cipher: "TLS_/]
 --- no_error_log
 SSL reused session
 [error]
 [alert]
 --- timeout: 10
+
+
+
+=== TEST 36: local certificate chain succeeds with sufficient verify depth
+--- config
+    lua_ssl_trusted_certificate ../html/trusted.crt;
+    lua_ssl_verify_depth 2;
+    location /t {
+        content_by_lua_block {
+            local sock = ngx.socket.tcp()
+            sock:settimeout(10000)
+            local ok, err = sock:connect("unix:$TEST_NGINX_SSL_VERIFY_SOCKET")
+            if not ok then
+                error(err)
+            end
+
+            local session
+            session, err = sock:sslhandshake(nil, "openresty.org", true)
+            if not session then
+                error(err)
+            end
+
+            local sent
+            sent, err = sock:send("GET / HTTP/1.0\r\nHost: openresty.org\r\n\r\n")
+            if not sent then
+                error(err)
+            end
+
+            local line
+            line, err = sock:receive()
+            if not line then
+                error(err)
+            end
+
+            sock:close()
+            ngx.say(line)
+        }
+    }
+--- user_files eval
+">>> trusted.crt
+$::VerifyRootCertificate"
+--- request
+GET /t
+--- response_body
+HTTP/1.1 200 OK
+--- no_error_log
+[error]
+[crit]
+[alert]
+[emerg]
+SSL reused session
+--- timeout: 15

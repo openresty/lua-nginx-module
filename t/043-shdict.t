@@ -2475,3 +2475,59 @@ error
 lua_shared_dict "dogs" is already defined as "dogs"
 --- error_log
 [emerg]
+
+
+
+=== TEST 94: ttl() of an expired entry is negative from the expiry millisecond on
+--- http_config
+    lua_shared_dict dogs 1m;
+--- config
+    location = /test {
+        content_by_lua_block {
+            local dogs = ngx.shared.dogs
+
+            local function now_ms()
+                ngx.update_time()
+                return math.floor(ngx.now() * 1000 + 0.5)
+            end
+
+            dogs:set("live", 33, 60)
+            dogs:set("forever", 34)
+
+            local expires = now_ms() + 10
+            dogs:set("expired", 32, 0.01)
+
+            -- read the ttl once in every millisecond, from the expiry
+            -- millisecond until 10 ms after it
+            local bad = {}
+            local now = expires - 1
+            while now < expires + 10 do
+                local t = now_ms()
+                if t > now then
+                    now = t
+                    local ttl, err = dogs:ttl("expired")
+                    if type(ttl) ~= "number" or ttl >= 0 then
+                        bad[#bad + 1] = (now - expires) .. " ms: "
+                                        .. tostring(ttl) .. " "
+                                        .. tostring(err)
+                    end
+                end
+            end
+
+            ngx.say("expired: ", #bad == 0 and "negative"
+                                 or table.concat(bad, ", "))
+
+            local ttl, err = dogs:ttl("live")
+            ngx.say("live: ", ttl > 0 and ttl <= 60, " ", err)
+            ttl, err = dogs:ttl("forever")
+            ngx.say("forever: ", ttl, " ", err)
+        }
+    }
+--- request
+GET /test
+--- response_body
+expired: negative
+live: true nil
+forever: 0 nil
+--- no_error_log
+[error]

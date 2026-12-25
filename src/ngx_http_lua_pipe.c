@@ -30,6 +30,7 @@ static ssize_t ngx_http_lua_pipe_fd_read(ngx_connection_t *c, u_char *buf,
     size_t size);
 static ssize_t ngx_http_lua_pipe_fd_write(ngx_connection_t *c, u_char *buf,
     size_t size);
+static int ngx_http_lua_pipe_create(int pipefd[2]);
 static void ngx_http_lua_pipe_close_helper(ngx_http_lua_pipe_t *pipe,
     ngx_http_lua_pipe_ctx_t *pipe_ctx, ngx_event_t *ev);
 static void ngx_http_lua_pipe_close_stdin(ngx_http_lua_pipe_t *pipe);
@@ -598,6 +599,32 @@ ngx_http_lua_execvpe(const char *program, char * const argv[],
 #endif
 
 
+static int
+ngx_http_lua_pipe_create(int pipefd[2])
+{
+#if (NGX_HTTP_LUA_HAVE_PIPE2)
+    return pipe2(pipefd, O_CLOEXEC);
+
+#else
+    ngx_err_t  err;
+
+    if (pipe(pipefd) == -1) {
+        return -1;
+    }
+
+    if (ngx_cloexec(pipefd[0]) == -1 || ngx_cloexec(pipefd[1]) == -1) {
+        err = ngx_errno;
+        (void) close(pipefd[0]);
+        (void) close(pipefd[1]);
+        ngx_set_errno(err);
+        return -1;
+    }
+
+    return 0;
+#endif
+}
+
+
 int
 ngx_http_lua_ffi_pipe_spawn(ngx_http_request_t *r,
     ngx_http_lua_ffi_pipe_proc_t *proc,
@@ -642,7 +669,7 @@ ngx_http_lua_ffi_pipe_spawn(ngx_http_request_t *r,
         goto free_pool;
     }
 
-    rc = pipe(in);
+    rc = ngx_http_lua_pipe_create(in);
     if (rc == -1) {
         *errbuf_size = ngx_snprintf(errbuf, *errbuf_size, "pipe failed: %s",
                                     strerror(errno))
@@ -650,7 +677,7 @@ ngx_http_lua_ffi_pipe_spawn(ngx_http_request_t *r,
         goto free_pool;
     }
 
-    rc = pipe(out);
+    rc = ngx_http_lua_pipe_create(out);
     if (rc == -1) {
         *errbuf_size = ngx_snprintf(errbuf, *errbuf_size, "pipe failed: %s",
                                     strerror(errno))
@@ -659,7 +686,7 @@ ngx_http_lua_ffi_pipe_spawn(ngx_http_request_t *r,
     }
 
     if (!merge_stderr) {
-        rc = pipe(err);
+        rc = ngx_http_lua_pipe_create(err);
         if (rc == -1) {
             *errbuf_size = ngx_snprintf(errbuf, *errbuf_size,
                                         "pipe failed: %s", strerror(errno))
@@ -860,6 +887,8 @@ ngx_http_lua_ffi_pipe_spawn(ngx_http_request_t *r,
                       "lua pipe: failed to close the in[0] pipe fd");
     }
 
+    in[0] = -1;
+
     stdin_fd = in[1];
 
     if (ngx_nonblocking(stdin_fd) == -1) {
@@ -876,6 +905,8 @@ ngx_http_lua_ffi_pipe_spawn(ngx_http_request_t *r,
         ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, ngx_errno,
                       "lua pipe: failed to close the out[1] pipe fd");
     }
+
+    out[1] = -1;
 
     stdout_fd = out[0];
 
@@ -894,6 +925,8 @@ ngx_http_lua_ffi_pipe_spawn(ngx_http_request_t *r,
             ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, ngx_errno,
                           "lua pipe: failed to close the err[1] pipe fd");
         }
+
+        err[1] = -1;
 
         stderr_fd = err[0];
 
@@ -945,12 +978,12 @@ ngx_http_lua_ffi_pipe_spawn(ngx_http_request_t *r,
 close_in_out_err_fd:
 
     if (!merge_stderr) {
-        if (close(err[0]) == -1) {
+        if (err[0] != -1 && close(err[0]) == -1) {
             ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, ngx_errno,
                           "failed to close the err[0] pipe fd");
         }
 
-        if (close(err[1]) == -1) {
+        if (err[1] != -1 && close(err[1]) == -1) {
             ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, ngx_errno,
                           "failed to close the err[1] pipe fd");
         }
@@ -958,24 +991,24 @@ close_in_out_err_fd:
 
 close_in_out_fd:
 
-    if (close(out[0]) == -1) {
+    if (out[0] != -1 && close(out[0]) == -1) {
         ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, ngx_errno,
                       "failed to close the out[0] pipe fd");
     }
 
-    if (close(out[1]) == -1) {
+    if (out[1] != -1 && close(out[1]) == -1) {
         ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, ngx_errno,
                       "failed to close the out[1] pipe fd");
     }
 
 close_in_fd:
 
-    if (close(in[0]) == -1) {
+    if (in[0] != -1 && close(in[0]) == -1) {
         ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, ngx_errno,
                       "failed to close the in[0] pipe fd");
     }
 
-    if (close(in[1]) == -1) {
+    if (in[1] != -1 && close(in[1]) == -1) {
         ngx_log_error(NGX_LOG_EMERG, ngx_cycle->log, ngx_errno,
                       "failed to close the in[1] pipe fd");
     }
@@ -1200,6 +1233,40 @@ ngx_http_lua_ffi_pipe_proc_destroy(ngx_http_lua_ffi_pipe_proc_t *proc)
     }
 
     ngx_http_lua_pipe_proc_finalize(proc);
+
+    /*
+     * pipe_proc_finalize -> ngx_http_lua_pipe_close_helper may leave pipe
+     * connections open with active timers/posted events when there are
+     * pending I/O operations (handler != dummy_handler).  Close them now
+     * before destroying the pool.
+     *
+     * Without this, when pool cleanup LIFO ordering causes pipe_proc_destroy
+     * to run before request_cleanup_handler (e.g. QUIC connection close path:
+     * ngx_quic_close_streams -> ngx_http_free_request -> ngx_destroy_pool),
+     * request_cleanup sees proc->pipe == NULL and returns early, leaving the
+     * timer live.  The timer then fires after the request pool is freed,
+     * accessing a dangling wait_co_ctx pointer -> SIGSEGV.
+     *
+     * ngx_close_connection handles everything: timers (ngx_del_timer),
+     * posted events (ngx_delete_posted_event), epoll removal, fd close,
+     * and connection recycling.
+     */
+
+    if (pipe->stdout_ctx && pipe->stdout_ctx->c) {
+        ngx_close_connection(pipe->stdout_ctx->c);
+        pipe->stdout_ctx->c = NULL;
+    }
+
+    if (pipe->stderr_ctx && pipe->stderr_ctx->c) {
+        ngx_close_connection(pipe->stderr_ctx->c);
+        pipe->stderr_ctx->c = NULL;
+    }
+
+    if (pipe->stdin_ctx && pipe->stdin_ctx->c) {
+        ngx_close_connection(pipe->stdin_ctx->c);
+        pipe->stdin_ctx->c = NULL;
+    }
+
     ngx_destroy_pool(pipe->pool);
     proc->pipe = NULL;
 }
@@ -2495,13 +2562,20 @@ ngx_http_lua_pipe_proc_read_stdout_cleanup(void *data)
                    "lua pipe proc read stdout cleanup");
 
     proc = wait_co_ctx->data;
+
+    wait_co_ctx->cleanup = NULL;
+
+    if (proc->pipe == NULL) {
+        /* pipe_proc_destroy already ran (LIFO pool cleanup) and cancelled
+         * timers/connections; nothing left to clean up here. */
+        return;
+    }
+
     c = proc->pipe->stdout_ctx->c;
     if (c) {
         rev = c->read;
         ngx_http_lua_pipe_clear_event(rev);
     }
-
-    wait_co_ctx->cleanup = NULL;
 }
 
 
@@ -2517,13 +2591,18 @@ ngx_http_lua_pipe_proc_read_stderr_cleanup(void *data)
                    "lua pipe proc read stderr cleanup");
 
     proc = wait_co_ctx->data;
+
+    wait_co_ctx->cleanup = NULL;
+
+    if (proc->pipe == NULL) {
+        return;
+    }
+
     c = proc->pipe->stderr_ctx->c;
     if (c) {
         rev = c->read;
         ngx_http_lua_pipe_clear_event(rev);
     }
-
-    wait_co_ctx->cleanup = NULL;
 }
 
 
@@ -2539,13 +2618,18 @@ ngx_http_lua_pipe_proc_write_cleanup(void *data)
                    "lua pipe proc write cleanup");
 
     proc = wait_co_ctx->data;
+
+    wait_co_ctx->cleanup = NULL;
+
+    if (proc->pipe == NULL) {
+        return;
+    }
+
     c = proc->pipe->stdin_ctx->c;
     if (c) {
         wev = c->write;
         ngx_http_lua_pipe_clear_event(wev);
     }
-
-    wait_co_ctx->cleanup = NULL;
 }
 
 
@@ -2561,13 +2645,23 @@ ngx_http_lua_pipe_proc_wait_cleanup(void *data)
                    "lua pipe proc wait cleanup");
 
     proc = wait_co_ctx->data;
+
+    wait_co_ctx->cleanup = NULL;
+
+    if (proc->pipe == NULL) {
+        /* pipe_proc_destroy already ran (LIFO pool cleanup) and closed
+         * connections, but wait uses wait_co_ctx->sleep (a standalone event,
+         * not tied to any connection), so ngx_close_connection in
+         * pipe_proc_destroy cannot cancel it.  Clear it here. */
+        ngx_http_lua_pipe_clear_event(&wait_co_ctx->sleep);
+        return;
+    }
+
     node = proc->pipe->node;
     pipe_node = (ngx_http_lua_pipe_node_t *) &node->color;
     pipe_node->wait_co_ctx = NULL;
 
     ngx_http_lua_pipe_clear_event(&wait_co_ctx->sleep);
-
-    wait_co_ctx->cleanup = NULL;
 }
 
 

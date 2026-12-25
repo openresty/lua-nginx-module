@@ -308,6 +308,9 @@ Nginx Compatibility
 
 The latest version of this module is compatible with the following versions of Nginx:
 
+* 1.31.x  (last tested: 1.31.2)
+* 1.31.x  (last tested: 1.31.1)
+* 1.29.x  (last tested: 1.29.8)
 * 1.29.x  (last tested: 1.29.2)
 * 1.27.x  (last tested: 1.27.1)
 * 1.25.x  (last tested: 1.25.1)
@@ -1054,6 +1057,27 @@ To run specific test files:
 
 
 To run a specific test block in a particular test file, add the line `--- ONLY` to the test block you want to run, and then use the `prove` utility to run that `.t` file.
+
+The cosocket queue regression in `t/196-socket-keepalive-queue.t` checks
+handoff, cancellation, and timeout recovery in the rewrite, access, and content
+phases. Its stress case uses a fixed random seed and runs five rounds for each
+pool size from one to three. Increase `TEST_NGINX_SOCKET_POOL_ROUNDS` for a
+longer run in one worker:
+
+    TEST_NGINX_SOCKET_POOL_ROUNDS=300 prove -I. -I/path/to/test-nginx/lib t/196-socket-keepalive-queue.t
+
+Each round waits for all surviving operations, forces garbage collection, and
+checks that the pool admits exactly its configured number of connections.
+The test also supports the HTTP/2, HTTP/3, and Valgrind modes of Test::Nginx;
+its request and QUIC idle timeouts increase with the round count.
+
+The request cleanup regression in `t/197-coroutine-request-cleanup.t` checks
+that client disconnects and `ngx.exit` cancel pending sleep timers owned by
+ordinary coroutines, including nesting across coroutine context list parts.
+It uses its own HTTP listener and shared-dictionary/semaphore barriers, so no
+Redis or memcached service is required. A debug build checks the exact timer
+cleanup log; an ASan build also detects dangling timer nodes after request
+memory is freed.
 
 There are also various testing modes based on mockeagain, valgrind, and etc. Refer to the [Test::Nginx documentation](https://search.cpan.org/perldoc?Test::Nginx) for more details for various advanced testing modes. See also the test reports for the Nginx test cluster running on Amazon EC2: <https://qa.openresty.org>.
 
@@ -1848,7 +1872,7 @@ This directive requires the [ngx_devel_kit](https://github.com/simplresty/ngx_de
 [Back to TOC](#directives)
 
 precontent_by_lua_block
---------------------
+-----------------------
 
 **syntax:** *precontent_by_lua_block { lua-script }*
 
@@ -1887,7 +1911,7 @@ of Nginx.
 [Back to TOC](#directives)
 
 precontent_by_lua_file
--------------------
+----------------------
 
 **syntax:** *precontent_by_lua_file &lt;path-to-lua-script-file&gt;*
 
@@ -3707,6 +3731,8 @@ lua_ssl_key_log
 
 Enables logging of client connection SSL keys in the [tcpsock:sslhandshake](#tcpsocksslhandshake) method and specifies the path to the key log file. Keys are logged in the SSLKEYLOGFILE format compatible with Wireshark.
 
+The key log contains TLS session secrets and must be protected accordingly. On Unix, a new key log is created with owner-only permissions. An existing key log must be owned by the user that starts the nginx master process and must not grant permissions to group or other users; otherwise, nginx rejects the configuration. Place the key log in a directory that untrusted local users cannot modify.
+
 [Back to TOC](#directives)
 
 lua_ssl_conf_command
@@ -3741,7 +3767,7 @@ This directive was first introduced in the `v0.10.21` release.
 [Back to TOC](#directives)
 
 lua_upstream_skip_openssl_default_verify
---------------------
+----------------------------------------
 
 **syntax:** *lua_upstream_skip_openssl_default_verify on|off*
 
@@ -3807,7 +3833,7 @@ This directive was first introduced in the `v0.9.20` release.
 [Back to TOC](#directives)
 
 precontent_by_lua_no_postpone
--------------------------
+-----------------------------
 
 **syntax:** *precontent_by_lua_no_postpone on|off*
 
@@ -3847,7 +3873,11 @@ This directive controls whether to check for premature client connection abortio
 
 When this directive is on, the ngx_lua module will monitor the premature connection close event on the downstream connections and when there is such an event, it will call the user Lua function callback (registered by [ngx.on_abort](#ngxon_abort)) or just stop and clean up all the Lua "light threads" running in the current request's request handler when there is no user callback function registered.
 
-According to the current implementation, however, if the client closes the connection before the Lua code finishes reading the request body data via [ngx.req.socket](#ngxreqsocket), then ngx_lua will neither stop all the running "light threads" nor call the user callback (if [ngx.on_abort](#ngxon_abort) has been called). Instead, the reading operation on [ngx.req.socket](#ngxreqsocket) will just return the error message "client aborted" as the second return value (the first return value is surely `nil`).
+If the client disconnects during a pending [ngx.req.socket](#ngxreqsocket) body read, the read returns `nil` with the error `"client aborted"`. The other light threads continue running.
+
+If Lua cancels the pending body read first, client-abort monitoring resumes. A later disconnect invokes the registered callback or, if none was registered, stops the request's light threads. This also applies when additional body bytes arrive between cancellation and disconnect.
+
+For pipelined HTTPS requests, the monitor can detect a TLS `close_notify` even when the next request exactly fills the header buffer. If more application data follows, it stays available for the next request. A TLS close notification behind those unread bytes becomes visible when nginx reads them.
 
 When TCP keepalive is disabled, it is relying on the client side to close the socket gracefully (by sending a `FIN` packet or something like that). For (soft) real-time web applications, it is highly recommended to configure the [TCP keepalive](http://tldp.org/HOWTO/TCP-Keepalive-HOWTO/overview.html) support in your system's TCP stack implementation in order to detect "half-open" TCP connections in time.
 
@@ -4060,6 +4090,7 @@ Nginx API for Lua
 * [tcpsock:connect](#tcpsockconnect)
 * [tcpsock:getfd](#getfd)
 * [tcpsock:setclientcert](#tcpsocksetclientcert)
+* [tcpsock:settrustedstore](#tcpsocksettrustedstore)
 * [tcpsock:sslhandshake](#tcpsocksslhandshake)
 * [tcpsock:send](#tcpsocksend)
 * [tcpsock:receive](#tcpsockreceive)
@@ -5149,7 +5180,7 @@ ngx.req.http_version
 
 **syntax:** *num = ngx.req.http_version()*
 
-**context:** *set_by_lua&#42;, rewrite_by_lua&#42;, access_by_lua&#42;, content_by_lua&#42;, header_filter_by_lua&#42;*
+**context:** *set_by_lua&#42;, rewrite_by_lua&#42;, access_by_lua&#42;, content_by_lua&#42;, header_filter_by_lua&#42;, log_by_lua&#42;*
 
 Returns the HTTP version number for the current request as a Lua number.
 
@@ -5164,7 +5195,7 @@ ngx.req.raw_header
 
 **syntax:** *str = ngx.req.raw_header(no_request_line?)*
 
-**context:** *set_by_lua&#42;, rewrite_by_lua&#42;, access_by_lua&#42;, content_by_lua&#42;, header_filter_by_lua&#42;*
+**context:** *set_by_lua&#42;, rewrite_by_lua&#42;, access_by_lua&#42;, content_by_lua&#42;, header_filter_by_lua&#42;, log_by_lua&#42;*
 
 Returns the original raw HTTP protocol header received by the Nginx server.
 
@@ -5249,7 +5280,7 @@ ngx.req.set_uri
 
 **context:** *set_by_lua&#42;, rewrite_by_lua&#42;, access_by_lua&#42;, content_by_lua&#42;, header_filter_by_lua&#42;, body_filter_by_lua&#42;*
 
-Rewrite the current request's (parsed) URI by the `uri` argument. The `uri` argument must be a Lua string and cannot be of zero length, or a Lua exception will be thrown.
+Rewrite the current request's (parsed) URI by the `uri` argument. The `uri` argument must be a Lua string and cannot be of zero length, or a Lua exception will be thrown.  After this function has been called, [ngx.req.is_internal](#ngxreqis_internal) will evaluate to true, even if this request came from a client.
 
 The optional boolean `jump` argument can trigger location rematch (or location jump) as [ngx_http_rewrite_module](http://nginx.org/en/docs/http/ngx_http_rewrite_module.html)'s [rewrite](http://nginx.org/en/docs/http/ngx_http_rewrite_module.html#rewrite) directive, that is, when `jump` is `true` (default to `false`), this function will never return and it will tell Nginx to try re-searching locations with the new URI value at the later `post-rewrite` phase and jumping to the new location.
 
@@ -6432,7 +6463,7 @@ It accepts the following values (defaults to `2`):
 `?`, 0x00 ~ 0x1F, 0x7F ~ 0xFF will be escaped.
 * `2`: escape `str` as a URI component. All characters except
 alphabetic characters, digits, `-`, `.`, `_`,
-`~` will be encoded as `%XX`.
+`~`, `!`, `'`, `(`, `)`, `*` will be encoded as `%XX`.
 
 [Back to TOC](#nginx-api-for-lua)
 
@@ -7711,7 +7742,7 @@ ngx.shared.DICT.ttl
 
 Retrieves the remaining TTL (time-to-live in seconds) of a key-value pair in the shm-based dictionary [ngx.shared.DICT](#ngxshareddict). Returns the TTL as a number if the operation is successfully completed or `nil` and an error message otherwise.
 
-If the key does not exist (or has already expired), this method will return `nil` and the error string `"not found"`.
+If the key does not exist, this method will return `nil` and the error string `"not found"`. A key that has expired but has not been removed from the dictionary yet returns a negative TTL.
 
 The TTL is originally determined by the `exptime` argument of the [set](#ngxshareddictset), [add](#ngxshareddictadd), [replace](#ngxshareddictreplace) (and the likes) methods. It has a time resolution of `0.001` seconds. A value of `0` means that the item will never expire.
 
@@ -8126,6 +8157,7 @@ Creates and returns a TCP or stream-oriented unix domain socket object (also kno
 * [bind](#tcpsockbind)
 * [connect](#tcpsockconnect)
 * [setclientcert](#tcpsocksetclientcert)
+* [settrustedstore](#tcpsocksettrustedstore)
 * [sslhandshake](#tcpsocksslhandshake)
 * [send](#tcpsocksend)
 * [receive](#tcpsockreceive)
@@ -8327,7 +8359,7 @@ This method was first introduced in the `v0.5.0rc1` release.
 
 
 tcpsock:getfd
---------------------
+-------------
 
 **syntax:** *fd, err = tcpsock:getfd()*
 
@@ -8365,6 +8397,36 @@ This method was first introduced in the `v0.10.22` release.
 
 [Back to TOC](#nginx-api-for-lua)
 
+tcpsock:settrustedstore
+-----------------------
+
+**syntax:** *ok, err = tcpsock:settrustedstore(x509_store)*
+
+**context:** *rewrite_by_lua&#42;, access_by_lua&#42;, content_by_lua&#42;, ngx.timer.&#42;*
+
+Set an X509 trusted certificate store on the TCP socket object. The store will be used by the
+[tcpsock:sslhandshake](#tcpsocksslhandshake) method to verify the remote server's certificate, in
+place of the CAs configured by the [lua_ssl_trusted_certificate](#lua_ssl_trusted_certificate)
+directive. This is useful when the set of trusted CAs is determined at request time, for example
+when talking to per-tenant upstreams whose CAs are not known at configuration time.
+
+* `x509_store` specifies an `X509_STORE *` cdata object that will be used during the SSL/TLS
+  handshake. Such an object can be built using the
+  [resty.openssl.x509.store](https://github.com/fffonion/lua-resty-openssl) library or directly via
+  raw OpenSSL FFI bindings.
+
+If `x509_store` is `nil`, this method will clear any previously set trusted store on the cosocket
+object.
+
+The TCP connection must already be established before calling this method.
+
+The trusted store only takes effect when the next [tcpsock:sslhandshake](#tcpsocksslhandshake)
+call is made with `ssl_verify` set to `true`; with verification off, the store is ignored. The
+store is consumed once per handshake and is not retained across handshakes, so callers wishing to
+apply it to a subsequent handshake on the same cosocket must call this method again.
+
+[Back to TOC](#nginx-api-for-lua)
+
 tcpsock:sslhandshake
 --------------------
 
@@ -8394,7 +8456,10 @@ the remote.
 The optional `ssl_verify` argument takes a Lua boolean value to
 control whether to perform SSL verification. When set to `true`, the server
 certificate will be verified according to the CA certificates specified by
-the [lua_ssl_trusted_certificate](#lua_ssl_trusted_certificate) directive.
+the [lua_ssl_trusted_certificate](#lua_ssl_trusted_certificate) directive,
+or, if [tcpsock:settrustedstore](#tcpsocksettrustedstore) has been called on
+this cosocket, by the X509 store supplied there (which takes precedence for
+this handshake).
 You may also need to adjust the [lua_ssl_verify_depth](#lua_ssl_verify_depth)
 directive to control how deep we should follow along the certificate chain.
 Also, when the `ssl_verify` argument is true and the
@@ -8412,7 +8477,7 @@ This method was first introduced in the `v0.9.11` release.
 [Back to TOC](#nginx-api-for-lua)
 
 tcpsock:getsslpointer
---------------------
+---------------------
 
 **syntax:** *sslpointer, err = tcpsock:getsslpointer()*
 
@@ -8427,7 +8492,7 @@ On success, returns the SSL pointer as a light userdata that can be passed to C 
 [Back to TOC](#nginx-api-for-lua)
 
 tcpsock:getsslctx
---------------------
+-----------------
 
 **syntax:** *sslctx, err = tcpsock:getsslctx()*
 
@@ -8442,7 +8507,7 @@ On success, returns the SSL pointer as a light userdata that can be passed to C 
 [Back to TOC](#nginx-api-for-lua)
 
 tcpsock:getsslsession
------------------------
+---------------------
 
 **syntax:** *session, err = tcpsock:getsslsession()*
 
@@ -9556,7 +9621,7 @@ This API was first introduced in the `0.9.5` release.
 [Back to TOC](#nginx-api-for-lua)
 
 ngx.worker.pids
---------------
+---------------
 
 **syntax:** *pids = ngx.worker.pids()*
 

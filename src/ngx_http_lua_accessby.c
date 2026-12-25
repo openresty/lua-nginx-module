@@ -64,8 +64,8 @@ ngx_http_lua_access_handler(ngx_http_request_t *r)
 
             tmp = *cur_ph;
 
-            memmove(cur_ph, cur_ph + 1,
-                    (last_ph - cur_ph) * sizeof (ngx_http_phase_handler_t));
+            ngx_memmove(cur_ph, cur_ph + 1,
+                        (last_ph - cur_ph) * sizeof(ngx_http_phase_handler_t));
 
             *last_ph = tmp;
 
@@ -106,7 +106,7 @@ ngx_http_lua_access_handler(ngx_http_request_t *r)
         }
 
         if (rc == NGX_OK) {
-            if (r->header_sent
+            if (r->header_sent || ctx->header_sent
                 || (r->headers_out.status != 0 && ctx->out != NULL))
             {
                 dd("header already sent");
@@ -115,17 +115,7 @@ ngx_http_lua_access_handler(ngx_http_request_t *r)
                  * so it is no longer safe to proceed to later phases
                  * which may generate responses again */
 
-                if (!ctx->eof) {
-                    dd("eof not yet sent");
-
-                    rc = ngx_http_lua_send_chain_link(r, ctx, NULL
-                                                     /* indicate last_buf */);
-                    if (rc == NGX_ERROR || rc > NGX_OK) {
-                        return rc;
-                    }
-                }
-
-                return NGX_HTTP_OK;
+                return ngx_http_lua_finalize_non_content_output(r, ctx);
             }
 
             return NGX_OK;
@@ -248,12 +238,9 @@ ngx_http_lua_access_by_chunk(lua_State *L, ngx_http_request_t *r)
     ngx_int_t            rc;
     ngx_uint_t           nreqs;
     lua_State           *co;
-    ngx_event_t         *rev;
     ngx_connection_t    *c;
     ngx_http_lua_ctx_t  *ctx;
     ngx_pool_cleanup_t  *cln;
-
-    ngx_http_lua_loc_conf_t     *llcf;
 
     /*  {{{ new coroutine to handle request */
     co = ngx_http_lua_new_thread(r, L, &co_ref);
@@ -317,29 +304,8 @@ ngx_http_lua_access_by_chunk(lua_State *L, ngx_http_request_t *r)
 
     ctx->context = NGX_HTTP_LUA_CONTEXT_ACCESS;
 
-    llcf = ngx_http_get_module_loc_conf(r, ngx_http_lua_module);
-
-    if (llcf->check_client_abort) {
-        r->read_event_handler = ngx_http_lua_rd_check_broken_connection;
-
-#if (NGX_HTTP_V2)
-        if (!r->stream) {
-#endif
-
-        rev = r->connection->read;
-
-        if (!rev->active) {
-            if (ngx_add_event(rev, NGX_READ_EVENT, 0) != NGX_OK) {
-                return NGX_ERROR;
-            }
-        }
-
-#if (NGX_HTTP_V2)
-        }
-#endif
-
-    } else {
-        r->read_event_handler = ngx_http_block_reading;
+    if (ngx_http_lua_set_read_handler(r) != NGX_OK) {
+        return NGX_ERROR;
     }
 
     c = r->connection;
@@ -380,7 +346,8 @@ ngx_http_lua_access_by_chunk(lua_State *L, ngx_http_request_t *r)
 
 #if 1
     if (rc == NGX_OK) {
-        if (r->header_sent || (r->headers_out.status != 0 && ctx->out != NULL))
+        if (r->header_sent || ctx->header_sent
+            || (r->headers_out.status != 0 && ctx->out != NULL))
         {
             dd("header already sent");
 
@@ -388,17 +355,7 @@ ngx_http_lua_access_by_chunk(lua_State *L, ngx_http_request_t *r)
              * so it is no longer safe to proceed to later phases
              * which may generate responses again */
 
-            if (!ctx->eof) {
-                dd("eof not yet sent");
-
-                rc = ngx_http_lua_send_chain_link(r, ctx, NULL
-                                                  /* indicate last_buf */);
-                if (rc == NGX_ERROR || rc > NGX_OK) {
-                    return rc;
-                }
-            }
-
-            return NGX_HTTP_OK;
+            return ngx_http_lua_finalize_non_content_output(r, ctx);
         }
 
         return NGX_OK;

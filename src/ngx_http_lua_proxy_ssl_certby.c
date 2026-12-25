@@ -43,7 +43,7 @@ ngx_http_lua_proxy_ssl_cert_set_callback(ngx_conf_t *cf)
 
     ssl = ucf->ssl;
 
-    if (!ssl->ctx) {
+    if (ssl == NULL || ssl->ctx == NULL) {
         ngx_log_error(NGX_LOG_EMERG, cf->log, 0,
                       "proxy_ssl_certificate_by_lua* should be used with "
                       "proxy_pass https url");
@@ -246,6 +246,19 @@ ngx_http_lua_proxy_ssl_cert_handler(ngx_ssl_conn_t *ssl_conn, void *data)
         }
 
         cctx->ctx_ref = LUA_NOREF;
+        cctx->pool = ngx_create_pool(128, c->log);
+        if (cctx->pool == NULL) {
+            goto failed;
+        }
+
+        dd("setting cctx");
+
+        if (SSL_set_ex_data(c->ssl->connection,
+                            ngx_http_lua_ssl_ctx_index, cctx) == 0)
+        {
+            ngx_ssl_error(NGX_LOG_ALERT, c->log, 0, "SSL_set_ex_data() failed");
+            goto failed;
+        }
     }
 
     cctx->connection = c;
@@ -254,19 +267,6 @@ ngx_http_lua_proxy_ssl_cert_handler(ngx_ssl_conn_t *ssl_conn, void *data)
     cctx->original_request_count = r->main->count;
     cctx->done = 0;
     cctx->entered_proxy_ssl_cert_handler = 1;
-    cctx->pool = ngx_create_pool(128, c->log);
-    if (cctx->pool == NULL) {
-        goto failed;
-    }
-
-    dd("setting cctx");
-
-    if (SSL_set_ex_data(c->ssl->connection, ngx_http_lua_ssl_ctx_index,
-                        cctx) == 0)
-    {
-        ngx_ssl_error(NGX_LOG_ALERT, c->log, 0, "SSL_set_ex_data() failed");
-        goto failed;
-    }
 
     llcf = ngx_http_get_module_loc_conf(r, ngx_http_lua_module);
 
@@ -493,17 +493,20 @@ ngx_http_lua_proxy_ssl_cert_by_chunk(lua_State *L, ngx_http_request_t *r)
 int
 ngx_http_lua_ffi_proxy_ssl_get_tls1_version(ngx_http_request_t *r, char **err)
 {
-    ngx_http_upstream_t             *u;
     ngx_ssl_conn_t                  *ssl_conn;
     ngx_connection_t                *c;
 
-    u = r->upstream;
-    if (u == NULL) {
+    if (r == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
 
-    c = u->peer.connection;
+    if (r->upstream == NULL) {
+        *err = "bad upstream";
+        return NGX_ERROR;
+    }
+
+    c = r->upstream->peer.connection;
     if (c == NULL || c->ssl == NULL) {
         *err = "bad upstream connection";
         return NGX_ERROR;
@@ -524,17 +527,20 @@ ngx_http_lua_ffi_proxy_ssl_get_tls1_version(ngx_http_request_t *r, char **err)
 int
 ngx_http_lua_ffi_proxy_ssl_clear_certs(ngx_http_request_t *r, char **err)
 {
-    ngx_http_upstream_t             *u;
     ngx_ssl_conn_t                  *ssl_conn;
     ngx_connection_t                *c;
 
-    u = r->upstream;
-    if (u == NULL) {
+    if (r == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
 
-    c = u->peer.connection;
+    if (r->upstream == NULL) {
+        *err = "bad upstream";
+        return NGX_ERROR;
+    }
+
+    c = r->upstream->peer.connection;
     if (c == NULL || c->ssl == NULL) {
         *err = "bad upstream connection";
         return NGX_ERROR;
@@ -555,19 +561,22 @@ int
 ngx_http_lua_ffi_proxy_ssl_set_der_certificate(ngx_http_request_t *r,
     const char *data, size_t len, char **err)
 {
-    ngx_http_upstream_t             *u;
     ngx_ssl_conn_t                  *ssl_conn;
     ngx_connection_t                *c;
     BIO                             *bio = NULL;
     X509                            *x509 = NULL;
 
-    u = r->upstream;
-    if (u == NULL) {
+    if (r == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
 
-    c = u->peer.connection;
+    if (r->upstream == NULL) {
+        *err = "bad upstream";
+        return NGX_ERROR;
+    }
+
+    c = r->upstream->peer.connection;
     if (c == NULL || c->ssl == NULL) {
         *err = "bad upstream connection";
         return NGX_ERROR;
@@ -640,19 +649,22 @@ int
 ngx_http_lua_ffi_proxy_ssl_set_der_private_key(ngx_http_request_t *r,
     const char *data, size_t len, char **err)
 {
-    ngx_http_upstream_t             *u;
     ngx_ssl_conn_t                  *ssl_conn;
     ngx_connection_t                *c;
     BIO                             *bio = NULL;
     EVP_PKEY                        *pkey = NULL;
 
-    u = r->upstream;
-    if (u == NULL) {
+    if (r == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
 
-    c = u->peer.connection;
+    if (r->upstream == NULL) {
+        *err = "bad upstream";
+        return NGX_ERROR;
+    }
+
+    c = r->upstream->peer.connection;
     if (c == NULL || c->ssl == NULL) {
         *err = "bad upstream connection";
         return NGX_ERROR;
@@ -711,19 +723,22 @@ ngx_http_lua_ffi_proxy_ssl_set_cert(ngx_http_request_t *r,
 #else
     int                i;
 #endif
-    ngx_http_upstream_t             *u;
     ngx_ssl_conn_t                  *ssl_conn;
     ngx_connection_t                *c;
     X509                            *x509 = NULL;
     STACK_OF(X509)                  *chain = cdata;
 
-    u = r->upstream;
-    if (u == NULL) {
+    if (r == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
 
-    c = u->peer.connection;
+    if (r->upstream == NULL) {
+        *err = "bad upstream";
+        return NGX_ERROR;
+    }
+
+    c = r->upstream->peer.connection;
     if (c == NULL || c->ssl == NULL) {
         *err = "bad upstream connection";
         return NGX_ERROR;
@@ -784,18 +799,21 @@ int
 ngx_http_lua_ffi_proxy_ssl_set_priv_key(ngx_http_request_t *r,
     void *cdata, char **err)
 {
-    ngx_http_upstream_t             *u;
     ngx_ssl_conn_t                  *ssl_conn;
     ngx_connection_t                *c;
     EVP_PKEY                        *pkey = NULL;
 
-    u = r->upstream;
-    if (u == NULL) {
+    if (r == NULL) {
         *err = "bad request";
         return NGX_ERROR;
     }
 
-    c = u->peer.connection;
+    if (r->upstream == NULL) {
+        *err = "bad upstream";
+        return NGX_ERROR;
+    }
+
+    c = r->upstream->peer.connection;
     if (c == NULL || c->ssl == NULL) {
         *err = "bad upstream connection";
         return NGX_ERROR;

@@ -8,7 +8,7 @@ use Test::Nginx::Socket::Lua;
 
 repeat_each(2);
 
-plan tests => repeat_each() * (blocks() * 3 + 79);
+plan tests => repeat_each() * (blocks() * 3 + 83);
 
 #no_diff();
 no_long_string();
@@ -374,12 +374,14 @@ bar
 --- config
     location /main {
         set $footer '';
+        proxy_http_version 1.0;
         proxy_pass http://127.0.0.1:$server_port/echo;
         header_filter_by_lua '
             ngx.var.footer = ngx.header.content_length
         ';
         echo_after_body $footer;
     }
+
     location /echo {
         content_by_lua 'ngx.print("Hello")';
     }
@@ -2186,6 +2188,7 @@ hi
 --- error_log eval
 [ "my Content-Length: 8589934591",
 qr/upstream prematurely closed connection while sending to client|upstream prematurely closed connection while reading upstream/]
+--- skip_nginx: 5: > 1.29.7
 
 
 
@@ -2269,5 +2272,104 @@ qr/^(a|A)ge: \d\r\n/ms
 GET /test
 --- response_body
 Hello World
+--- no_error_log
+[error]
+
+
+
+=== TEST 98: override WWW-Authenticate from upstream in header_filter_by_lua
+--- config
+    location /main {
+        proxy_pass http://127.0.0.1:$server_port/upstream;
+        header_filter_by_lua_block {
+            ngx.header["WWW-Authenticate"] = "Bearer realm=\"new\""
+        }
+    }
+
+    location = /upstream {
+        content_by_lua_block {
+            ngx.header["WWW-Authenticate"] = "Basic realm=\"old\""
+            ngx.status = 401
+            ngx.say("unauth")
+        }
+    }
+--- request
+GET /main
+--- error_code: 401
+--- response_headers
+WWW-Authenticate: Bearer realm="new"
+--- response_body
+unauth
+--- no_error_log
+[error]
+
+
+
+=== TEST 99: override WWW-Authenticate set earlier in the same phase
+--- config
+    location /t {
+        content_by_lua_block {
+            ngx.header["WWW-Authenticate"] = "Basic realm=\"old\""
+            ngx.header["WWW-Authenticate"] = "Bearer realm=\"new\""
+            ngx.status = 401
+            ngx.say("unauth")
+        }
+    }
+--- request
+GET /t
+--- error_code: 401
+--- response_headers
+WWW-Authenticate: Bearer realm="new"
+--- response_body
+unauth
+--- no_error_log
+[error]
+
+
+
+=== TEST 100: set WWW-Authenticate to table value (multi-value)
+--- config
+    location /t {
+        content_by_lua_block {
+            ngx.header["WWW-Authenticate"] = { "Basic realm=\"a\"", "Bearer realm=\"b\"" }
+            ngx.status = 401
+            ngx.say("unauth")
+        }
+    }
+--- request
+GET /t
+--- error_code: 401
+--- raw_response_headers_like eval
+qr/WWW-Authenticate: Basic realm="a"\r\nWWW-Authenticate: Bearer realm="b"\r\n/i
+--- response_body
+unauth
+--- no_error_log
+[error]
+
+
+
+=== TEST 101: clear WWW-Authenticate from upstream in header_filter_by_lua
+--- config
+    location /main {
+        proxy_pass http://127.0.0.1:$server_port/upstream;
+        header_filter_by_lua_block {
+            ngx.header["WWW-Authenticate"] = nil
+        }
+    }
+
+    location = /upstream {
+        content_by_lua_block {
+            ngx.header["WWW-Authenticate"] = "Basic realm=\"old\""
+            ngx.status = 401
+            ngx.say("unauth")
+        }
+    }
+--- request
+GET /main
+--- error_code: 401
+--- response_headers
+!WWW-Authenticate
+--- response_body
+unauth
 --- no_error_log
 [error]

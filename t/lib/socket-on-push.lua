@@ -28,10 +28,11 @@ function _M.command(control, command, name, data)
     assert(reply == "OK", reply)
 end
 
-function _M.connect(name, callback)
+function _M.connect(name, callback, backlog)
     local sock = socket()
     assert(sock:connect("127.0.0.1", port, {
         pool = name, pool_size = 1, on_push = callback,
+        backlog = backlog,
     }))
     if sock:getreusedtimes() == 0 then
         assert(sock:send("OPEN " .. name .. "\n"))

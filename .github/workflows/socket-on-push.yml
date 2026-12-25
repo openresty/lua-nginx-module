@@ -7,6 +7,7 @@ on:
     paths:
       - 'src/ngx_http_lua_socket_tcp.*'
       - 't/190-socket-on-push.t'
+      - 't/196-socket-keepalive-queue.t'
       - 't/lib/socket-on-push.lua'
       - 't/lib/tcp-push-server.py'
       - '.github/workflows/socket-on-push.yml'
@@ -41,7 +42,7 @@ jobs:
             https://openresty.org/download/openresty-1.27.1.2.tar.gz | tar xz
           curl --fail --location --retry 3 \
             https://nginx.org/download/nginx-${{ matrix.nginx }}.tar.gz | tar xz
-          git clone --branch v0.1.32 --depth=1 \
+          git clone --branch v0.1.35rc3 --depth=1 \
             https://github.com/openresty/lua-resty-core.git lua-resty-core
 
       - name: Build LuaJIT and nginx with the module under test
@@ -70,7 +71,8 @@ jobs:
           TEST_NGINX_SLEEP: '0.01'
         run: |
           nginx -V
-          prove -v t/190-socket-on-push.t t/000-sanity.t t/002-content.t
+          prove -v t/190-socket-on-push.t t/196-socket-keepalive-queue.t \
+            t/000-sanity.t t/002-content.t
 
       - name: Upload nginx logs on failure
         if: failure()

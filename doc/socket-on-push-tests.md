@@ -19,8 +19,9 @@ Callbacks receive arbitrary chunks of a TCP byte stream, not application
 messages. Tests explicitly cover a one-byte push, separated fragments, binary
 data, and a payload larger than the read buffer, as well as reply/keep-open,
 reply/close, callback failure, EOF, and the behavior without a callback. They
-also check callback lifetime across request completion and pool checkout.
+also check callback lifetime across request completion, pool checkout, and
+handoff to a queued connection.
 
 The `Socket on_push tests` GitHub Actions workflow builds the module with
 nginx 1.27.1 and 1.29.4 on Ubuntu 22.04 and 24.04, runs each push case twice,
-and runs the existing basic Lua sanity/content tests.
+and runs the existing queued-connection and basic Lua sanity/content tests.
