@@ -328,6 +328,11 @@ ngx_http_lua_balancer_init(ngx_conf_t *cf, ngx_http_upstream_srv_conf_t *us)
         return NGX_ERROR;
     }
 
+#ifdef NGX_HTTP_UPSTREAM_NO_DEFAULT_KEEPALIVE
+    /* Explicit native keepalive configuration is still honored. */
+    us->flags |= NGX_HTTP_UPSTREAM_NO_DEFAULT_KEEPALIVE;
+#endif
+
     lscf->balancer.original_init_peer = us->peer.init;
 
     us->peer.init = ngx_http_lua_balancer_init_peer;
