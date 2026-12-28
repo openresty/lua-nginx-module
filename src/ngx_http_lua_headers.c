@@ -99,6 +99,29 @@ ngx_http_lua_ngx_req_http_version(lua_State *L)
 }
 
 
+#ifdef NGX_HTTP_RAW_HEADER_BLOCK
+static int
+ngx_http_lua_ngx_req_raw_header_block(lua_State *L, ngx_http_request_t *mr,
+    unsigned no_pseudo_headers)
+{
+    u_char  *p, *end;
+
+    p = mr->raw_header_block.elts;
+    end = p + mr->raw_header_block.nelts;
+
+    if (no_pseudo_headers) {
+        while (p < end && *p == ':') {
+            p = (u_char *) ngx_strlchr(p, end, LF) + 1;
+        }
+    }
+
+    lua_pushlstring(L, (char *) p, end - p);
+
+    return 1;
+}
+#endif
+
+
 static int
 ngx_http_lua_ngx_req_raw_header(lua_State *L)
 {
@@ -139,9 +162,15 @@ ngx_http_lua_ngx_req_raw_header(lua_State *L)
     hc = mr->http_connection;
     c = mr->connection;
 
-#if (NGX_HTTP_V2)
-    if (mr->stream) {
+#if (NGX_HTTP_V2 || NGX_HTTP_V3)
+    if (mr->http_version == NGX_HTTP_VERSION_20
+        || mr->http_version == NGX_HTTP_VERSION_30)
+    {
+#ifdef NGX_HTTP_RAW_HEADER_BLOCK
+        return ngx_http_lua_ngx_req_raw_header_block(L, mr, no_req_line);
+#else
         return luaL_error(L, "http2 requests not supported yet");
+#endif
     }
 #endif
 
