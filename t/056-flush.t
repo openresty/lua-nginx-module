@@ -13,7 +13,7 @@ use Test::Nginx::Socket::Lua;
 
 repeat_each(2);
 
-plan tests => repeat_each() * 60;
+plan tests => repeat_each() * 64;
 
 #no_diff();
 no_long_string();
@@ -529,3 +529,33 @@ qr/lua flush requires waiting: buffered 0x[0-9a-f]+, delayed:1/,
 --- no_error_log
 [error]
 --- timeout: 4
+
+
+
+=== TEST 18: the flush buf is allocated only once per request
+--- config
+    location /test {
+        content_by_lua_block {
+            for i = 1, 5 do
+                ngx.say("hello ", i)
+                local ok, err = ngx.flush(i % 2 == 0)
+                if not ok then
+                    ngx.log(ngx.ERR, "flush failed: ", err)
+                    return
+                end
+            end
+        }
+    }
+--- request
+GET /test
+--- response_body
+hello 1
+hello 2
+hello 3
+hello 4
+hello 5
+--- grep_error_log eval: qr/lua allocate new flush buf/
+--- grep_error_log_out
+lua allocate new flush buf
+--- no_error_log
+[error]

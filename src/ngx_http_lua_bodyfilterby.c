@@ -560,6 +560,19 @@ ngx_http_lua_body_filter_param_set(lua_State *L, ngx_http_request_t *r,
              * in the last buf of "in" */
             for (cl = in; cl; cl = cl->next) {
                 if (cl->next == NULL) {
+                    if (cl->buf == ctx->flush_buf) {
+                        /* the ngx.flush() buf is shared by other chain
+                         * links which may still be queued, so we mark
+                         * a copy of it instead */
+                        b = ngx_calloc_buf(r->pool);
+                        if (b == NULL) {
+                            return luaL_error(L, "no memory");
+                        }
+
+                        b->flush = 1;
+                        cl->buf = b;
+                    }
+
                     if (r == r->main) {
                         cl->buf->last_buf = 1;
 
